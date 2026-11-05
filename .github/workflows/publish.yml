@@ -1,0 +1,128 @@
+name: Publish to crates.io
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify release
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: afastorm
+          POSTGRES_PASSWORD: afastorm-test-password
+          POSTGRES_DB: afastorm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U afastorm -d afastorm_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      AFASTORM_TEST_DATABASE_URL: postgres://afastorm:afastorm-test-password@127.0.0.1:5432/afastorm_test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Test SQLite and migration features
+        run: cargo test --features sqlite,migrate
+
+      - name: Check PostgreSQL and migration features
+        run: cargo check --no-default-features --features postgres,migrate
+
+      - name: Run PostgreSQL integration tests
+        run: cargo test --no-default-features --features derive,postgres,migrate --test orm_postgres -- --ignored
+
+  publish:
+    name: Publish
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag version matches Cargo.toml
+        shell: bash
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          CARGO_VERSION=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
+            echo "::error::Tag version '$TAG_VERSION' does not match Cargo.toml version '$CARGO_VERSION'."
+            exit 1
+          fi
+          DERIVE_VERSION=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' afastorm-derive/Cargo.toml | head -1)
+          echo "DERIVE_VERSION=$DERIVE_VERSION" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Publish derive dependency when needed
+        id: publish_derive
+        shell: bash
+        run: |
+          if curl --fail --silent "https://crates.io/api/v1/crates/afastorm-derive/$DERIVE_VERSION" >/dev/null; then
+            echo "afastorm-derive $DERIVE_VERSION is already published"
+            echo "already_indexed=true" >> "$GITHUB_OUTPUT"
+          else
+            if publish_output=$(cargo publish --package afastorm-derive 2>&1); then
+              printf '%s\n' "$publish_output"
+              echo "already_indexed=false" >> "$GITHUB_OUTPUT"
+            elif grep -Fq "crate afastorm-derive@$DERIVE_VERSION already exists on crates.io index" <<< "$publish_output"; then
+              printf '%s\n' "$publish_output"
+              echo "::notice::afastorm-derive $DERIVE_VERSION already exists in the crates.io index"
+              echo "already_indexed=true" >> "$GITHUB_OUTPUT"
+            else
+              printf '%s\n' "$publish_output"
+              exit 1
+            fi
+          fi
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+      - name: Wait for derive crate to appear on crates.io
+        if: steps.publish_derive.outputs.already_indexed != 'true'
+        shell: bash
+        run: |
+          for attempt in {1..60}; do
+            if curl --fail --silent --show-error "https://crates.io/api/v1/crates/afastorm-derive/$DERIVE_VERSION" >/dev/null; then
+              exit 0
+            fi
+            echo "Waiting for afastorm-derive to become available ($attempt/30)"
+            sleep 10
+          done
+          echo "::error::afastorm-derive did not become available on crates.io."
+          exit 1
+
+      - name: Publish afastorm
+        shell: bash
+        run: |
+          PACKAGE_VERSION=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          if curl --fail --silent "https://crates.io/api/v1/crates/afastorm/$PACKAGE_VERSION" >/dev/null; then
+            echo "afastorm $PACKAGE_VERSION is already published"
+          else
+            if publish_output=$(cargo publish --package afastorm 2>&1); then
+              printf '%s\n' "$publish_output"
+            elif grep -Fq "crate afastorm@$PACKAGE_VERSION already exists on crates.io index" <<< "$publish_output"; then
+              printf '%s\n' "$publish_output"
+              echo "::notice::afastorm $PACKAGE_VERSION already exists in the crates.io index"
+            else
+              printf '%s\n' "$publish_output"
+              exit 1
+            fi
+          fi
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

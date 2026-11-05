@@ -1,0 +1,13 @@
+[book]
+title = "afastorm Documentation"
+authors = ["ahriknow"]
+language = "en"
+src = "src"
+description = "An SQLx-based Rust ORM with SQLite and PostgreSQL support."
+
+[build]
+build-dir = "book"
+
+[output.html]
+git-repository-url = "https://github.com/ahriknow/afastorm"
+site-url = "/afastorm/"

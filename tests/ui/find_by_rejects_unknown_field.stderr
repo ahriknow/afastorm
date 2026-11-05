@@ -1,0 +1,5 @@
+error: find_by references unknown model field `missing`
+ --> tests/ui/find_by_rejects_unknown_field.rs:4:22
+  |
+4 | #[orm(find_by(email, missing))]
+  |                      ^^^^^^^

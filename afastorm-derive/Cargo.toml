@@ -1,0 +1,22 @@
+[package]
+name = "afastorm-derive"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.94"
+authors = ["ahriknow <ahriknow@ahriknow.com>"]
+license = "MIT"
+description = "Procedural derive macro for model metadata in the afastorm SQLx ORM."
+repository = "https://github.com/ahriknow/afastorm"
+homepage = "https://github.com/ahriknow/afastorm"
+documentation = "https://docs.rs/afastorm-derive"
+readme = "README.md"
+keywords = ["orm", "derive", "sqlx"]
+categories = ["database"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "parsing"] }

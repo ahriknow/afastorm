@@ -1,0 +1,5 @@
+error: find_json field `name` must be serde_json::Value or Option<serde_json::Value>
+ --> tests/ui/find_json_requires_json_field.rs:5:8
+  |
+5 | struct User {
+  |        ^^^^

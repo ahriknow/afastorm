@@ -1,0 +1,85 @@
+name: afastorm CI
+
+on:
+  push:
+    branches:
+      - develop
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: SQLite tests (${{ matrix.rust }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ["1.94.0", "stable"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: rustfmt
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Test SQLite and migration features
+        run: cargo test --features sqlite,migrate
+
+      - name: Check PostgreSQL and migration features
+        run: cargo check --no-default-features --features postgres,migrate
+
+  postgres:
+    name: PostgreSQL integration tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: afastorm
+          POSTGRES_PASSWORD: afastorm-test-password
+          POSTGRES_DB: afastorm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U afastorm -d afastorm_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      AFASTORM_TEST_DATABASE_URL: postgres://afastorm:afastorm-test-password@127.0.0.1:5432/afastorm_test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run PostgreSQL integration tests
+        run: cargo test --no-default-features --features derive,postgres,migrate --test orm_postgres -- --ignored
+
+  package:
+    name: Package manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify package file manifests
+        run: |
+          cargo package --package afastorm --list
+          cargo package --package afastorm-derive --list

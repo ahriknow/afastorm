@@ -1,0 +1,20 @@
+[book]
+title = "afastorm 文档"
+authors = ["ahriknow"]
+language = "zh"
+src = "src"
+description = "基于 SQLx 的 Rust ORM，支持 SQLite 和 PostgreSQL。"
+
+[rust]
+edition = "2024"
+
+[build]
+build-dir = "../book/zh"
+
+[output.html]
+git-repository-url = "https://github.com/ahriknow/afastorm"
+site-url = "/afastorm/"
+default-theme = "latte"
+preferred-dark-theme = "mocha"
+additional-css = ["../en/theme/catppuccin.css"]
+additional-js = ["../en/theme/language-switch.js"]

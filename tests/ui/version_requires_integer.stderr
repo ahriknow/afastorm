@@ -1,0 +1,5 @@
+error: version fields must be non-optional i32 or i64
+ --> tests/ui/version_requires_integer.rs:6:14
+  |
+6 |     version: f64,
+  |              ^^^

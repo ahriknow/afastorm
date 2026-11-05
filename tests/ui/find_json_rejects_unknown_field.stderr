@@ -1,0 +1,5 @@
+error: find_json references unknown model field `missing`
+ --> tests/ui/find_json_rejects_unknown_field.rs:5:8
+  |
+5 | struct User {
+  |        ^^^^
