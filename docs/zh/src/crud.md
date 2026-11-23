@@ -52,6 +52,8 @@ let users = orm.repo::<User>()?;
 | `all()` | `Result<Vec<M>>` | 读取所有匹配记录；过滤和分页请使用 `query()`。 |
 | `count()` / `count_where(condition)` | `Result<i64>` | 统计总数或匹配数量。 |
 | `delete(id)` | `Result<u64>` | 配置软删除时标记删除，否则物理删除。 |
+| `delete_with(id, marker)` | `Result<u64>` | 使用显式删除标记执行软删除；模型必须声明软删除字段。 |
+| `soft_delete_where(condition, marker)` | `Result<u64>` | 使用显式标记批量软删除匹配记录；模型必须声明软删除字段。 |
 | `restore(id)` | `Result<u64>` | 清除软删除标记；模型必须声明软删除字段。 |
 | `force_delete(id)` | `Result<u64>` | 物理删除，包括软删除模型。 |
 | `delete_where(condition)` | `Result<u64>` | 物理删除所有匹配记录，不执行软删除。 |
@@ -191,7 +193,8 @@ let active_users: Vec<User> = users.fetch_all(&query).await?;
 ## 过滤和计数
 
 derive 生成的字段代理提供类型化条件。`Option<T>` 字段的比较接收 `T`。支持
-`eq`、`ne`、`gt`、`gte`、`lt`、`lte` 和 `like`：
+`eq`、`ne`、`gt`、`gte`、`lt`、`lte`、`like` 和忽略大小写的 `ilike`；集合筛选可使用
+`in_values` 和 `not_in_values`：
 
 ```rust,ignore
 let condition = User::active
@@ -212,7 +215,8 @@ let total = users.count().await?;
 let matching = users.count_where(User::active.is_true()).await?;
 ```
 
-条件可通过 `and`/`or` 组合；可空字段可用 `is_null` 和 `is_not_null`：
+条件可通过 `and`/`or` 组合；布尔字段支持 `is_true`、`is_false`，可空字段支持 `is_null` 和
+`is_not_null`：
 
 ```rust,ignore
 let not_deleted = User::deleted_at.is_null();
@@ -248,6 +252,9 @@ let query = users
 `restore(id)` 清除标记；`force_delete(id)` 始终物理删除。`delete_versioned` 和
 `restore_versioned` 会检查调用者期望的版本。`delete_where(condition)` 是物理删除，使用前应
 谨慎确认条件。
+
+自定义 SQLx 类型或需要写入审计信息时，使用 `delete_with(id, marker)` 或
+`soft_delete_where(condition, marker)` 显式提供软删除标记；两者只更新当前标记为 `NULL` 的行。
 
 以上操作受 Repository 的模型注册和软删除设置约束。若需要事务，请从事务对象获取 Repository，
 见[事务](./transactions.md)。

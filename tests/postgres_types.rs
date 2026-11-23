@@ -17,6 +17,7 @@ struct PostgresScalarTypes {
     double: f64,
     text: String,
     bytes: Vec<u8>,
+    optional_small_int: Option<i16>,
     json: serde_json::Value,
     optional_boolean: Option<bool>,
     optional_json: Option<serde_json::Value>,
@@ -67,6 +68,7 @@ fn sample_model() -> PostgresScalarTypes {
         double: -1234.56789,
         text: "PostgreSQL text".to_owned(),
         bytes: vec![0, 1, 255],
+        optional_small_int: None,
         json: serde_json::json!({
             "name": "afastorm",
             "enabled": true,
@@ -156,6 +158,7 @@ async fn postgres_roundtrips_all_supported_scalar_model_types() -> Result<()> {
     assert_eq!(stored.double, expected.double);
     assert_eq!(stored.text, expected.text);
     assert_eq!(stored.bytes, expected.bytes);
+    assert_eq!(stored.optional_small_int, expected.optional_small_int);
     assert_eq!(stored.json, expected.json);
     assert_eq!(stored.optional_boolean, expected.optional_boolean);
     assert_eq!(stored.optional_json, expected.optional_json);
@@ -191,6 +194,7 @@ async fn postgres_roundtrips_all_supported_scalar_model_types() -> Result<()> {
     #[cfg(feature = "bit-vec")]
     assert_eq!(stored.bit_vec, expected.bit_vec);
 
+    expected.optional_small_int = Some(42);
     expected.optional_boolean = None;
     expected.optional_json = None;
     repository.update(&mut expected, None).await?;
@@ -200,6 +204,7 @@ async fn postgres_roundtrips_all_supported_scalar_model_types() -> Result<()> {
         .expect("updated PostgreSQL row");
     assert_eq!(stored.optional_boolean, None);
     assert_eq!(stored.optional_json, None);
+    assert_eq!(stored.optional_small_int, Some(42));
     repository.force_delete(id).await?;
     Ok(())
 }

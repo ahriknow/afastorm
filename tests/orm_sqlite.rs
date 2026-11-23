@@ -1,25 +1,36 @@
 #![cfg(all(feature = "sqlite", feature = "derive"))]
 
 use afastorm::{
-    Dialect, Error, Field, FieldType, Migration, Model, ModelRegistry, Orm, Result, Statement,
-    Value,
+    BindValue, Error, Field, FieldType, Migration, Model, ModelRegistry, Orm, Result, Statement,
 };
 use sqlx::FromRow;
 
 #[derive(Debug, FromRow, Model)]
-#[orm(
-    table = "orm_users",
-    admin(label = "用户", list, detail, create, update, delete)
-)]
+#[orm(table = "orm_users")]
 struct User {
     #[orm(primary_key, auto_increment)]
     id: Option<i64>,
-    #[orm(unique, admin(label = "名称", list, detail, create, update))]
+    #[orm(unique)]
     name: String,
     #[orm(soft_delete)]
     deleted_at: Option<String>,
     #[orm(version)]
     version: i64,
+}
+
+#[derive(Debug, FromRow, Model)]
+#[orm(table = "orm_schema_defaults")]
+struct SchemaDefaults {
+    #[orm(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[cfg(feature = "uuid")]
+    #[orm(default_uuid)]
+    tid: sqlx::types::Uuid,
+    #[orm(default_string = "member")]
+    role: String,
+    username: String,
+    #[orm(column = "username_lower", generated_lowercase_of = "username")]
+    username_lower: String,
 }
 
 #[derive(Debug, FromRow, Model)]
@@ -29,6 +40,13 @@ struct JsonDocument {
     id: Option<i64>,
     payload: serde_json::Value,
     optional_payload: Option<serde_json::Value>,
+}
+
+#[derive(Debug, FromRow, Model)]
+#[orm(table = "ignored_migration_models", ignore_migration)]
+struct IgnoredMigrationModel {
+    #[orm(primary_key)]
+    id: i64,
 }
 
 #[derive(Debug, FromRow, Model)]
@@ -96,7 +114,7 @@ mod generated_find_by_trait_scope {
     use afastorm::{Repository, Result};
 
     pub async fn by_email(
-        repo: &Repository<FindByUser>,
+        repo: &Repository<FindByUser, sqlx::Sqlite>,
         email: String,
     ) -> Result<Option<FindByUser>> {
         repo.find_by_email(email).await
@@ -108,7 +126,7 @@ mod generated_find_json_trait_scope {
     use afastorm::{Repository, Result};
 
     pub async fn by_theme(
-        repo: &Repository<FindJsonDocument>,
+        repo: &Repository<FindJsonDocument, sqlx::Sqlite>,
         theme: serde_json::Value,
     ) -> Result<Option<FindJsonDocument>> {
         repo.find_json_eq_profile_settings_theme(theme).await
@@ -119,62 +137,79 @@ fn registry() -> ModelRegistry {
     ModelRegistry::new().register::<User>()
 }
 
-#[derive(Clone, Copy)]
-struct CustomSqliteDialect;
+#[cfg(feature = "migrate")]
+#[tokio::test]
+async fn dropping_all_public_objects_rejects_non_postgres_dialects() -> Result<(), Error> {
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:").await?;
+    let mut transaction = orm.begin().await?;
+    let error = transaction.drop_public_objects().await.unwrap_err();
+    assert!(error.to_string().contains("only supported by PostgreSQL"));
+    transaction.rollback().await?;
+    Ok(())
+}
 
-impl Dialect for CustomSqliteDialect {
-    fn name(&self) -> &'static str {
-        "sqlite"
-    }
+#[cfg(feature = "migrate")]
+#[tokio::test]
+async fn schema_registry_migrations_create_initial_schema_and_apply_changes() -> Result<(), Error> {
+    let registry = ModelRegistry::new().register::<User>();
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
+        .await?
+        .with_models(registry);
 
-    fn quote_identifier(&self, identifier: &str) -> Result<String> {
-        afastorm::SqliteDialect.quote_identifier(identifier)
-    }
+    assert_eq!(orm.migrate_schema().await?, 1);
+    assert_eq!(orm.migrate_schema().await?, 0);
 
-    fn placeholder(&self, index: usize) -> String {
-        afastorm::SqliteDialect.placeholder(index)
-    }
-
-    fn column_type(&self, field_type: FieldType) -> &'static str {
-        afastorm::SqliteDialect.column_type(field_type)
-    }
-
-    fn auto_increment_primary_key(&self) -> &'static str {
-        afastorm::SqliteDialect.auto_increment_primary_key()
-    }
-
-    fn boolean_default(&self, value: bool) -> &'static str {
-        afastorm::SqliteDialect.boolean_default(value)
-    }
+    let expanded = orm.clone().with_models(
+        ModelRegistry::new()
+            .register::<User>()
+            .register::<SchemaDefaults>(),
+    );
+    assert_eq!(expanded.migrate_schema().await?, 1);
+    assert_eq!(expanded.migrate_schema().await?, 0);
+    Ok(())
 }
 
 #[tokio::test]
-async fn custom_dialect_can_use_a_sqlx_any_driver() -> Result<(), Error> {
-    let orm = Orm::connect_with_dialect("sqlite::memory:", CustomSqliteDialect, 1).await?;
-    assert_eq!(orm.driver(), afastorm::OrmDriver::Custom);
+async fn sqlite_orm_uses_the_compile_time_database_type() -> Result<(), Error> {
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:").await?;
     let value: (i64,) = orm.query_as("SELECT ?").bind(7_i64).fetch_one().await?;
     assert_eq!(value.0, 7);
-    assert!(
-        Orm::connect_with_dialect("sqlite::memory:", CustomSqliteDialect, 0)
-            .await
-            .is_err()
-    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ignored_models_are_excluded_from_schema_migrations() -> Result<(), Error> {
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
+        .await?
+        .with_models(ModelRegistry::new().register::<IgnoredMigrationModel>());
+
+    assert!(orm.schema_statements()?.is_empty());
+    assert!(orm.schema_snapshot()?.models.is_empty());
+    orm.create_registered_tables().await?;
+
+    let table_count: (i64,) = orm
+        .query_as("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .bind("ignored_migration_models")
+        .fetch_one()
+        .await?;
+    assert_eq!(table_count.0, 0);
+
     Ok(())
 }
 
 #[tokio::test]
 async fn transaction_commits_and_rolls_back_without_pool_arguments()
 -> Result<(), Box<dyn std::error::Error>> {
-    let orm = Orm::connect("sqlite::memory:").await?;
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:").await?;
     orm.query("CREATE TABLE transaction_probe (id INTEGER PRIMARY KEY)")
         .execute()
         .await?;
 
     let mut transaction = orm.begin().await?;
-    let insert = Statement::from_sql(
+    let insert = Statement::<sqlx::Sqlite>::from_sql(
         orm.dialect(),
         "INSERT INTO transaction_probe (id) VALUES (?)",
-        vec![Value::I64(1)],
+        vec![BindValue::new(1_i64)],
     )?;
     transaction.execute(&insert).await?;
     transaction.rollback().await?;
@@ -185,10 +220,10 @@ async fn transaction_commits_and_rolls_back_without_pool_arguments()
     assert_eq!(count.0, 0);
 
     let mut transaction = orm.begin().await?;
-    let insert = Statement::from_sql(
+    let insert = Statement::<sqlx::Sqlite>::from_sql(
         orm.dialect(),
         "INSERT INTO transaction_probe (id) VALUES (?)",
-        vec![Value::I64(2)],
+        vec![BindValue::new(2_i64)],
     )?;
     transaction.execute(&insert).await?;
     transaction.commit().await?;
@@ -201,9 +236,38 @@ async fn transaction_commits_and_rolls_back_without_pool_arguments()
 }
 
 #[tokio::test]
+async fn transaction_queries_and_scripts_use_the_orm() -> Result<(), Error> {
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:").await?;
+    let mut transaction = orm.begin().await?;
+    let count = transaction
+        .execute_script(
+            "CREATE TABLE transaction_script_probe (id INTEGER PRIMARY KEY); \
+             INSERT INTO transaction_script_probe (id) VALUES (1);",
+        )
+        .await?;
+    assert_eq!(count, 2);
+
+    let row: (i64,) = transaction
+        .query_as("SELECT COUNT(*) FROM transaction_script_probe WHERE id = ?")
+        .bind(1_i64)
+        .fetch_one()
+        .await?;
+    assert_eq!(row.0, 1);
+    let missing: Option<(i64,)> = transaction
+        .query_as("SELECT id FROM transaction_script_probe WHERE id = ?")
+        .bind(2_i64)
+        .fetch_optional()
+        .await?;
+    assert!(missing.is_none());
+    transaction.rollback().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn transaction_supports_model_repository_operations() -> Result<(), Box<dyn std::error::Error>>
 {
-    let orm = Orm::connect("sqlite::memory:")
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
         .await?
         .with_models(registry());
     let users = orm.repo::<User>()?;
@@ -254,7 +318,7 @@ async fn transaction_supports_model_repository_operations() -> Result<(), Box<dy
 #[tokio::test]
 async fn transaction_callback_commits_on_success_and_rolls_back_on_error()
 -> Result<(), Box<dyn std::error::Error>> {
-    let orm = Orm::connect("sqlite::memory:")
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
         .await?
         .with_models(registry());
     orm.repo::<User>()?.create_table().await?;
@@ -294,9 +358,16 @@ async fn transaction_callback_commits_on_success_and_rolls_back_on_error()
 #[tokio::test]
 async fn exports_registered_schema_and_creates_model_tables()
 -> Result<(), Box<dyn std::error::Error>> {
-    let orm = Orm::connect("sqlite::memory:")
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
         .await?
-        .with_models(registry());
+        .with_models(
+            registry().index(
+                afastorm::IndexDefinition::new("ux_live_user_name", "orm_users")
+                    .column("name")
+                    .unique()
+                    .where_null("deleted_at"),
+            ),
+        );
     orm.create_registered_tables().await?;
     let snapshot = orm.schema_snapshot()?;
     assert_eq!(snapshot.driver, "sqlite");
@@ -312,6 +383,28 @@ async fn exports_registered_schema_and_creates_model_tables()
             .iter()
             .any(|field| field.definition == "\"id\" INTEGER PRIMARY KEY AUTOINCREMENT")
     );
+    let automatic_orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
+        .await?
+        .with_models(ModelRegistry::new().register::<HTTPServer>());
+    let automatic_snapshot = automatic_orm.schema_snapshot()?;
+    let automatic_table = automatic_snapshot
+        .models
+        .iter()
+        .find(|model| model.table_name == "http_server")
+        .expect("registered model with automatic timestamp fields");
+    assert!(
+        automatic_table
+            .fields
+            .iter()
+            .any(|field| field.column_name == "created_text"
+                && field.definition.contains("DEFAULT (CURRENT_TIMESTAMP)"))
+    );
+    assert_eq!(snapshot.indexes.len(), 1);
+    assert!(
+        snapshot.indexes[0]
+            .create_sql
+            .contains("WHERE \"deleted_at\" IS NULL")
+    );
     assert_eq!(
         serde_json::from_str::<afastorm::SchemaSnapshot>(&serde_json::to_string(&snapshot)?)?,
         snapshot
@@ -320,10 +413,54 @@ async fn exports_registered_schema_and_creates_model_tables()
 }
 
 #[tokio::test]
+async fn schema_defaults_and_generated_columns_are_applied()
+-> Result<(), Box<dyn std::error::Error>> {
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
+        .await?
+        .with_models(ModelRegistry::new().register::<SchemaDefaults>());
+    let snapshot = orm.schema_snapshot()?;
+    let schema = &snapshot.models[0];
+    #[cfg(feature = "uuid")]
+    assert!(
+        schema
+            .fields
+            .iter()
+            .any(|field| field.column_name == "tid" && field.definition.contains("DEFAULT"))
+    );
+    assert!(
+        schema
+            .fields
+            .iter()
+            .any(|field| field.column_name == "role"
+                && field.definition.contains("DEFAULT 'member'"))
+    );
+    assert!(schema.fields.iter().any(|field| {
+        field.column_name == "username_lower"
+            && field
+                .definition
+                .contains("GENERATED ALWAYS AS (lower(\"username\")) STORED")
+    }));
+    orm.create_registered_tables().await?;
+    let insert = orm
+        .insert_into("orm_schema_defaults")
+        .value("username", "Ahrie")
+        .build()?;
+    orm.execute(&insert).await?;
+    let select = orm
+        .select_from("orm_schema_defaults")
+        .select(SchemaDefaults::role.untyped())
+        .select(SchemaDefaults::username_lower.untyped())
+        .build()?;
+    let row: (String, String) = orm.fetch_one(&select).await?;
+    assert_eq!(row, ("member".to_owned(), "ahrie".to_owned()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn inferred_table_names_and_automatic_fields_match_their_types()
 -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(HTTPServer::INFO.table_name, "http_server");
-    let orm = Orm::connect("sqlite::memory:")
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
         .await?
         .with_models(ModelRegistry::new().register::<HTTPServer>());
     let repo = orm.repo::<HTTPServer>()?;
@@ -383,7 +520,7 @@ async fn generated_model_fields_build_typed_conditions_and_ordering() -> Result<
         .and(TypedQueryModel::optional_name.is_null())
         .and(TypedQueryModel::rank.gt(2_i32))
         .and(TypedQueryModel::active.is_true());
-    let orm = Orm::connect("sqlite::memory:")
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
         .await?
         .with_models(ModelRegistry::new().register::<TypedQueryModel>());
     let statement = orm
@@ -397,21 +534,14 @@ async fn generated_model_fields_build_typed_conditions_and_ordering() -> Result<
         statement.sql,
         "SELECT \"id\", \"display_name\", \"optional_name\", \"rank\", \"active\" FROM \"typed_query_models\" WHERE (((\"display_name\" >= ? AND \"optional_name\" IS NULL) AND \"rank\" > ?) AND \"active\" = ?) ORDER BY \"display_name\" ASC, \"rank\" DESC"
     );
-    assert_eq!(
-        statement.binds,
-        vec![
-            Value::String("Ada".to_owned()),
-            Value::I32(2),
-            Value::Bool(true)
-        ]
-    );
+    assert_eq!(statement.binds.len(), 3);
     Ok(())
 }
 
 #[tokio::test]
 async fn generated_find_by_methods_query_single_and_multiple_fields()
 -> Result<(), Box<dyn std::error::Error>> {
-    let orm = Orm::connect("sqlite::memory:")
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
         .await?
         .with_models(ModelRegistry::new().register::<FindByUser>());
     let repo = orm.repo::<FindByUser>()?;
@@ -448,7 +578,7 @@ async fn generated_find_json_methods_cover_json_lookup_operations()
 -> Result<(), Box<dyn std::error::Error>> {
     use serde_json::{Value as JsonValue, json};
 
-    let orm = Orm::connect("sqlite::memory:")
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
         .await?
         .with_models(ModelRegistry::new().register::<FindJsonDocument>());
     let repo = orm.repo::<FindJsonDocument>()?;
@@ -599,20 +729,9 @@ async fn generated_find_json_methods_cover_json_lookup_operations()
 #[tokio::test]
 async fn sqlite_model_crud_migrations_soft_delete_and_version_lock()
 -> Result<(), Box<dyn std::error::Error>> {
-    let orm = Orm::connect("sqlite::memory:")
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
         .await?
         .with_models(registry());
-    const {
-        assert!(User::INFO.admin_enabled);
-        assert!(User::INFO.admin_delete);
-    }
-    let name = User::INFO
-        .fields
-        .iter()
-        .find(|field| field.column_name == "name")
-        .expect("name metadata");
-    assert_eq!(name.admin_label, Some("名称"));
-    assert!(name.admin_list && name.admin_detail && name.admin_create && name.admin_update);
     let repo = orm.repo::<User>()?;
 
     orm.migrate(&[Migration {
@@ -695,7 +814,7 @@ async fn sqlite_model_crud_migrations_soft_delete_and_version_lock()
 
 #[tokio::test]
 async fn sqlite_queries_bind_values_and_preserve_question_marks_in_strings() {
-    let orm = Orm::connect("sqlite::memory:")
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
         .await
         .expect("in-memory SQLite connection");
     let value: (String,) = orm
@@ -709,7 +828,7 @@ async fn sqlite_queries_bind_values_and_preserve_question_marks_in_strings() {
 
 #[tokio::test]
 async fn sqlite_json_values_round_trip_and_filter() -> Result<(), Box<dyn std::error::Error>> {
-    let orm = Orm::connect("sqlite::memory:")
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
         .await?
         .with_models(ModelRegistry::new().register::<JsonDocument>());
     orm.create_registered_tables().await?;
@@ -726,7 +845,10 @@ async fn sqlite_json_values_round_trip_and_filter() -> Result<(), Box<dyn std::e
     );
     let repo = orm.repo::<JsonDocument>()?;
     assert_eq!(
-        repo.query().select("payload").build()?.sql,
+        repo.query()
+            .select(afastorm::Field::new("payload"))
+            .build()?
+            .sql,
         "SELECT \"payload\" FROM \"orm_json_documents\""
     );
     let payload = serde_json::json!({

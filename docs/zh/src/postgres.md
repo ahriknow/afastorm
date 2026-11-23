@@ -11,8 +11,10 @@
 | `i16`、`i32`、`i64` | `SMALLINT`、`INTEGER`、`BIGINT` |
 | `f32`、`f64` | `REAL`、`DOUBLE PRECISION` |
 | `String` | `TEXT` |
+| `#[orm(length = N)] String` | `VARCHAR(N)` |
+| `#[orm(text)] String` | `TEXT` |
 | `Vec<u8>` | `BYTEA` |
-| `serde_json::Value` | `JSONB` |
+| `serde_json::Value`、标记 `#[orm(json)]` 的 SQLx JSON wrapper | `JSONB` |
 | `uuid::Uuid`（`uuid`） | `UUID` |
 | chrono/time 日期时间类型 | `DATE`、`TIME`、`TIMESTAMP` 或 `TIMESTAMPTZ` |
 | `rust_decimal::Decimal`、`bigdecimal::BigDecimal` | `NUMERIC` |

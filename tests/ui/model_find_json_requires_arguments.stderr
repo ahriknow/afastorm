@@ -1,0 +1,5 @@
+error: unexpected end of input, expected parentheses
+ --> tests/ui/model_find_json_requires_arguments.rs:4:16
+  |
+4 | #[orm(find_json)]
+  |                ^

@@ -8,24 +8,27 @@
 
 **afastorm** is a framework-independent Rust ORM built on SQLx. Define models, register them once,
 then use typed repositories and transactions without passing a connection pool to every operation.
-It supports SQLite and PostgreSQL, schema migrations, soft deletion, optimistic locking, and
+It supports SQLite, PostgreSQL, and MySQL, schema migrations, soft deletion, optimistic locking, and
 generated lookups.
 
-afastorm does not depend on AFaster. It exposes optional admin metadata for application
-integrations, but does not generate or serve an admin UI.
+afastorm does not depend on AFaster and contains no HTTP admin metadata or UI concerns. Framework
+integrations can maintain their own presentation metadata alongside the ORM registry.
 
 ## Features
 
-- **SQLx-backed drivers** — Native SQLite and PostgreSQL support, selected with Cargo features.
+- **SQLx-backed drivers** — Native SQLite, PostgreSQL, and MySQL support, selected with Cargo features.
 - **Derived models** — `#[derive(Model)]` generates model metadata and typed field helpers.
-- **Typed repositories** — CRUD operations, conditions, ordering, pagination, and counts.
+- **Typed repositories** — CRUD operations, conditions, ordering, pagination, counts, and joins.
+- **Ignored model fields** — Keep application-only fields out of database mappings and SQL.
+- **Schema indexes** — Register normal, unique, and composite indexes with `ModelRegistry`.
 - **Generated lookups** — `#[orm(find_by)]` for field/composite lookups and `#[orm(find_json(...))]`
   for declared JSON paths.
 - **Transactions** — Run multiple repository operations on the same connection.
 - **Migrations** — Migration API and CLI, with reviewed SQL files and schema-snapshot-based
   generation for supported changes.
 - **Data integrity** — Optional soft deletion, automatic timestamps, and optimistic version locks.
-- **Extensible SQL** — A `Dialect` trait for custom dialects supported by SQLx `Any`.
+- **Compile-time backends** — `Orm<DB>` statically selects SQLite, PostgreSQL, or MySQL; URLs do not
+  switch database drivers at runtime.
 - **Optional SQLx types** — UUID, chrono, time, decimal, network, MAC, bit-vector, and PostgreSQL
   array/range support through Cargo features.
 
@@ -35,7 +38,7 @@ SQLite is enabled by default. Add `migrate` to use the migration API and CLI:
 
 ```toml
 [dependencies]
-afastorm = { version = "0.0.1", features = ["migrate"] }
+afastorm = { version = "0.0.2", features = ["migrate"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde_json = "1"
 ```
@@ -43,12 +46,23 @@ serde_json = "1"
 For PostgreSQL, disable default features and select the driver:
 
 ```toml
-afastorm = { version = "0.0.1", default-features = false, features = [
+afastorm = { version = "0.0.2", default-features = false, features = [
     "derive", "postgres", "migrate"
 ] }
 ```
 
-The minimum supported Rust version is **1.94**. See [Cargo features](docs/src/features.md) for all
+For MySQL:
+
+```toml
+afastorm = { version = "0.0.2", default-features = false, features = [
+    "derive", "mysql", "migrate"
+] }
+```
+
+For servers that require `caching_sha2_password` or `sha256_password` when no TLS connection is
+configured, enable the optional `mysql-rsa` feature. Prefer TLS for application traffic.
+
+The minimum supported Rust version is **1.94**. See [Cargo features](docs/en/src/features.md) for all
 features and [backend type guides](#documentation) for database-specific type mappings.
 
 ## Quick start
@@ -84,9 +98,16 @@ async fn main() -> afastorm::Result<()> {
 }
 ```
 
+Derived fields are available as associated constants, for example `User::email.eq(...)`,
+`User::id.asc()`, and `User::id.desc()`; the old `User::id()` form is not generated.
+
 Models must be registered before creating their repositories. Registration does not create database
 tables; use migrations to manage application schemas. `Repository::create_table()` is available for
 tests and simple development workflows.
+
+Use `#[orm(ignore)]` on application-only fields to exclude them from database columns, SQL values,
+and row decoding. Ignored fields must implement `Default`; if the model also derives SQLx
+`FromRow`, mark the field with `#[sqlx(skip)]` as well.
 
 ## Generated lookups
 
@@ -129,8 +150,27 @@ let account = profiles
     .await?;
 ```
 
-See the [CRUD guide](docs/src/crud.md) and [model guide](docs/src/models.md) for the full API,
-operation list, and compile-time validation rules.
+JSON path lookups are implemented for SQLite and PostgreSQL; MySQL supports native JSON storage but
+does not currently support these generated lookups.
+
+See the [CRUD guide](docs/en/src/crud.md) and [model guide](docs/en/src/models.md) for the full API,
+operation list, and compile-time validation rules. Field-level `find_by` takes no arguments;
+model-level `find_by(...)` requires one or more existing Rust field names. `find_json` is model-level
+only and likewise requires a JSON field path and supported operations.
+
+## Joins
+
+The ORM query builder supports inner, left, and right joins without writing SQL:
+
+```rust,ignore
+let statement = orm
+    .select_from("users")
+    .select(afastorm::Field::new("users.email"))
+    .select(afastorm::Field::new("posts.title"))
+    .left_join("posts", "users.id", "posts.user_id")
+    .build()?;
+let rows: Vec<(String, Option<String>)> = orm.fetch_all(&statement).await?;
+```
 
 ## Migrations
 
@@ -150,20 +190,24 @@ cargo run --no-default-features --features derive,sqlite,migrate --bin afastorm 
 
 The CLI accepts `--database-url` or `DATABASE_URL`; it does not load application configuration
 files. Schema-diff generation supports a limited set of changes, so inspect generated SQL and use
-manual migrations for unsupported or potentially destructive changes. See the [migration guide](docs/src/migrations.md).
+manual migrations for unsupported or potentially destructive changes. See the [migration guide](docs/en/src/migrations.md).
+
+Database commands work with `sqlite://`, `postgres://`/`postgresql://`, and `mysql://` URLs. The
+same `migrate`, `status`, and `rollback` commands are available for each enabled SQLx driver.
 
 ## Documentation
 
-- [English mdBook source](docs/src/introduction.md)
+- [English mdBook source](docs/en/src/introduction.md)
 - [简体中文文档](docs/zh/src/introduction.md)
-- [Cargo features](docs/src/features.md)
-- [Models and generated lookups](docs/src/models.md)
-- [CRUD guide](docs/src/crud.md)
-- [Transactions](docs/src/transactions.md)
-- [Migrations](docs/src/migrations.md)
-- [SQLite types](docs/src/sqlite.md)
-- [PostgreSQL types](docs/src/postgres.md)
-- [Custom dialects](docs/src/dialects.md)
+- [Cargo features](docs/en/src/features.md)
+- [Models and generated lookups](docs/en/src/models.md)
+- [CRUD guide](docs/en/src/crud.md)
+- [Transactions](docs/en/src/transactions.md)
+- [Migrations](docs/en/src/migrations.md)
+- [SQLite types](docs/en/src/sqlite.md)
+- [PostgreSQL types](docs/en/src/postgres.md)
+- [MySQL types](docs/en/src/mysql.md)
+- [Custom dialects](docs/en/src/dialects.md)
 
 API reference: [docs.rs/afastorm](https://docs.rs/afastorm).
 
@@ -173,6 +217,7 @@ Run SQLite tests:
 
 ```sh
 cargo test --no-default-features --features derive,sqlite,migrate
+cargo test --no-default-features --features derive,sqlite,migrate,uuid,chrono,time
 ```
 
 PostgreSQL integration tests use `AFASTORM_TEST_DATABASE_URL` and create tables and test data in the
@@ -180,6 +225,24 @@ configured database. Point it only at a dedicated test database:
 
 ```sh
 cargo test --no-default-features --features derive,postgres,migrate --test orm_postgres -- --ignored
+cargo test --no-default-features \
+  --features derive,postgres,migrate,uuid,chrono,time \
+  --test cross_backend postgres_cross_backend_orm_compatibility -- --ignored
+cargo test --no-default-features \
+  --features derive,postgres,migrate,uuid,chrono,time,rust_decimal,bigdecimal,ipnetwork,ipnet,mac_address,bit-vec \
+  --test postgres_types postgres_roundtrips_all_supported_scalar_model_types -- --ignored
+```
+
+MySQL integration tests use `AFASTORM_MYSQL_TEST_DATABASE_URL`:
+
+```sh
+cargo test --no-default-features --features derive,mysql,migrate,mysql-rsa --test orm_mysql -- --ignored
+cargo test --no-default-features \
+  --features derive,mysql,migrate,mysql-rsa,uuid,chrono,time,rust_decimal,bigdecimal \
+  --test mysql_types -- --ignored
+cargo test --no-default-features \
+  --features derive,mysql,migrate,mysql-rsa,uuid,chrono,time \
+  --test cross_backend mysql_cross_backend_orm_compatibility -- --ignored
 ```
 
 ## License

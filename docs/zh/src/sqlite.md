@@ -9,7 +9,9 @@ afastorm 生成的列类型声明，不代表数据库会严格限制每个存�
 |---|---|---|
 | `bool`、`i16`、`i32`、`i64` | `INTEGER` | 布尔值由 SQLx 绑定和解码。 |
 | `f32`、`f64` | `REAL` | |
-| `String`、`serde_json::Value` | `TEXT` | JSON 序列化为文本，读取时解析。 |
+| `String`、`serde_json::Value`、标记 `#[orm(json)]` 的 SQLx JSON wrapper | `TEXT` | JSON 序列化为文本，读取时解析。 |
+| `#[orm(length = N)] String` | `VARCHAR(N)` | SQLite 不强制长度，但按 VARCHAR 数值亲和性存储。 |
+| `#[orm(text)] String` | `TEXT` | 显式文本映射。 |
 | `Vec<u8>` | `BLOB` | 原始字节。 |
 | `uuid::Uuid`（`uuid`） | `TEXT` | 使用 SQLx SQLite UUID 编解码。 |
 | chrono / time 日期时间类型 | `TEXT` | 使用 SQLx SQLite 类型支持。 |

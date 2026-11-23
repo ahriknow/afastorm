@@ -1,4 +1,4 @@
-#![cfg(all(feature = "migrate", feature = "sqlite"))]
+#![cfg(feature = "migrate")]
 
 use std::{
     fs,
@@ -91,6 +91,7 @@ fn cli_does_not_accept_application_config_files() {
 }
 
 #[test]
+#[cfg(all(feature = "sqlite", not(feature = "postgres")))]
 fn cli_migrates_inspects_and_rolls_back_using_a_direct_sqlite_url() {
     let root = temp_dir();
     let directory = root.join("migrations");
@@ -125,6 +126,156 @@ fn cli_migrates_inspects_and_rolls_back_using_a_direct_sqlite_url() {
         String::from_utf8_lossy(&migrated.stderr)
     );
     assert!(String::from_utf8_lossy(&migrated.stdout).contains("applied 0001 create probe"));
+
+    let status = Command::new(env!("CARGO_BIN_EXE_afastorm"))
+        .args(["--database-url", &database_url, "status"])
+        .current_dir(&root)
+        .env_remove("DATABASE_URL")
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("0001"));
+
+    let rollback = Command::new(env!("CARGO_BIN_EXE_afastorm"))
+        .args([
+            "--database-url",
+            &database_url,
+            "--dir",
+            directory.to_str().unwrap(),
+            "rollback",
+            "0001",
+        ])
+        .current_dir(&root)
+        .env_remove("DATABASE_URL")
+        .output()
+        .unwrap();
+    assert!(
+        rollback.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+    assert!(String::from_utf8_lossy(&rollback.stdout).contains("rolled back 0001"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+#[ignore = "requires AFASTORM_TEST_DATABASE_URL pointing to a dedicated PostgreSQL test database"]
+fn cli_migrates_inspects_and_rolls_back_using_postgres_url() {
+    let database_url = std::env::var("AFASTORM_TEST_DATABASE_URL")
+        .expect("AFASTORM_TEST_DATABASE_URL is required");
+    let root = temp_dir();
+    let directory = root.join("migrations");
+    fs::create_dir_all(&directory).unwrap();
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let table = format!("afastorm_cli_pg_{suffix}");
+    fs::write(
+        directory.join("0001_create_probe.up.sql"),
+        format!("CREATE TABLE \"{table}\" (\"id\" BIGINT PRIMARY KEY);"),
+    )
+    .unwrap();
+    fs::write(
+        directory.join("0001_create_probe.down.sql"),
+        format!("DROP TABLE \"{table}\";"),
+    )
+    .unwrap();
+
+    let migrated = Command::new(env!("CARGO_BIN_EXE_afastorm"))
+        .args([
+            "--database-url",
+            &database_url,
+            "--dir",
+            directory.to_str().unwrap(),
+            "migrate",
+        ])
+        .current_dir(&root)
+        .env_remove("DATABASE_URL")
+        .output()
+        .unwrap();
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("applied 0001"));
+
+    let status = Command::new(env!("CARGO_BIN_EXE_afastorm"))
+        .args(["--database-url", &database_url, "status"])
+        .current_dir(&root)
+        .env_remove("DATABASE_URL")
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("0001"));
+
+    let rollback = Command::new(env!("CARGO_BIN_EXE_afastorm"))
+        .args([
+            "--database-url",
+            &database_url,
+            "--dir",
+            directory.to_str().unwrap(),
+            "rollback",
+            "0001",
+        ])
+        .current_dir(&root)
+        .env_remove("DATABASE_URL")
+        .output()
+        .unwrap();
+    assert!(
+        rollback.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+    assert!(String::from_utf8_lossy(&rollback.stdout).contains("rolled back 0001"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(feature = "mysql")]
+#[ignore = "requires AFASTORM_MYSQL_TEST_DATABASE_URL pointing to a dedicated MySQL test database"]
+fn cli_migrates_inspects_and_rolls_back_using_mysql_url() {
+    let database_url = std::env::var("AFASTORM_MYSQL_TEST_DATABASE_URL")
+        .expect("AFASTORM_MYSQL_TEST_DATABASE_URL is required");
+    let root = temp_dir();
+    let directory = root.join("migrations");
+    fs::create_dir_all(&directory).unwrap();
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let table = format!("afastorm_cli_mysql_{suffix}");
+    fs::write(
+        directory.join("0001_create_probe.up.sql"),
+        format!("CREATE TABLE `{table}` (`id` BIGINT PRIMARY KEY);"),
+    )
+    .unwrap();
+    fs::write(
+        directory.join("0001_create_probe.down.sql"),
+        format!("DROP TABLE `{table}`;"),
+    )
+    .unwrap();
+
+    let migrated = Command::new(env!("CARGO_BIN_EXE_afastorm"))
+        .args([
+            "--database-url",
+            &database_url,
+            "--dir",
+            directory.to_str().unwrap(),
+            "migrate",
+        ])
+        .current_dir(&root)
+        .env_remove("DATABASE_URL")
+        .output()
+        .unwrap();
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    assert!(String::from_utf8_lossy(&migrated.stdout).contains("applied 0001"));
 
     let status = Command::new(env!("CARGO_BIN_EXE_afastorm"))
         .args(["--database-url", &database_url, "status"])

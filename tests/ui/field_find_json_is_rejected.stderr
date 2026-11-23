@@ -1,0 +1,5 @@
+error: find_json is only supported as a model-level attribute
+ --> tests/ui/field_find_json_is_rejected.rs:5:11
+  |
+5 |     #[orm(find_json)]
+  |           ^^^^^^^^^

@@ -2,6 +2,33 @@
 
 use afastorm::{Model, ModelRegistry, Orm, Result};
 
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+struct AuditPayload {
+    timestamp: i64,
+    actor_tid: String,
+    actor_id: i64,
+}
+
+#[derive(Debug, Model)]
+#[orm(table = "custom_json_roundtrip")]
+struct CustomJsonRoundtrip {
+    #[orm(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[orm(json)]
+    required: sqlx::types::Json<AuditPayload>,
+    #[orm(json)]
+    optional: Option<sqlx::types::Json<AuditPayload>>,
+}
+
+#[derive(Debug, Model)]
+#[orm(table = "custom_json_soft_delete")]
+struct CustomJsonSoftDelete {
+    #[orm(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[orm(json, soft_delete)]
+    deleted_at: Option<sqlx::types::Json<AuditPayload>>,
+}
+
 #[derive(Debug, Model)]
 #[orm(table = "sqlx_type_roundtrips")]
 struct SqlxTypeRoundtrip {
@@ -38,25 +65,116 @@ struct SqlxTypeRoundtrip {
     time_datetime: time::PrimitiveDateTime,
     #[cfg(feature = "time")]
     time_datetime_utc: time::OffsetDateTime,
-    #[cfg(feature = "rust_decimal")]
-    decimal: rust_decimal::Decimal,
-    #[cfg(feature = "bigdecimal")]
-    big_decimal: bigdecimal::BigDecimal,
-    #[cfg(any(feature = "ipnetwork", feature = "ipnet"))]
-    ip_addr: std::net::IpAddr,
-    #[cfg(feature = "ipnetwork")]
-    ip_network: ipnetwork::IpNetwork,
-    #[cfg(feature = "ipnet")]
-    ip_net: ipnet::IpNet,
-    #[cfg(feature = "mac_address")]
-    mac_address: mac_address::MacAddress,
-    #[cfg(feature = "bit-vec")]
-    bit_vec: bit_vec::BitVec,
+}
+
+#[tokio::test]
+async fn sqlite_roundtrips_custom_json_model_types() -> Result<()> {
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
+        .await?
+        .with_models(
+            ModelRegistry::new()
+                .register::<CustomJsonRoundtrip>()
+                .register::<CustomJsonSoftDelete>(),
+        );
+    let repo = orm.repo::<CustomJsonRoundtrip>()?;
+    repo.create_table().await?;
+
+    let payload = AuditPayload {
+        timestamp: 1_798_876_800_123,
+        actor_tid: "d9428888-122b-11e1-b85c-61cd3cbb3210".to_owned(),
+        actor_id: 42,
+    };
+    let mut model = CustomJsonRoundtrip {
+        id: None,
+        required: sqlx::types::Json(payload.clone()),
+        optional: Some(sqlx::types::Json(payload.clone())),
+    };
+
+    repo.insert(&mut model).await?;
+    let stored = repo
+        .find_by_id(model.id.expect("generated id"))
+        .await?
+        .expect("inserted row");
+    assert_eq!(stored.required.0, payload);
+    assert_eq!(stored.optional.map(|value| value.0), Some(payload.clone()));
+
+    model.optional = None;
+    repo.update(&mut model, None).await?;
+    let updated = repo
+        .find_by_id(model.id.expect("generated id"))
+        .await?
+        .expect("updated row");
+    assert!(updated.optional.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_delete_with_preserves_custom_json_marker() -> Result<()> {
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
+        .await?
+        .with_models(ModelRegistry::new().register::<CustomJsonSoftDelete>());
+    let repo = orm.repo::<CustomJsonSoftDelete>()?;
+    repo.create_table().await?;
+
+    let mut model = CustomJsonSoftDelete {
+        id: None,
+        deleted_at: None,
+    };
+    repo.insert(&mut model).await?;
+    let id = model.id.expect("generated id");
+    let marker = sqlx::types::Json(AuditPayload {
+        timestamp: 1_798_876_800_123,
+        actor_tid: "d9428888-122b-11e1-b85c-61cd3cbb3210".to_owned(),
+        actor_id: 42,
+    });
+
+    assert_eq!(repo.delete_with(id, marker.clone()).await?, 1);
+    assert!(repo.find_by_id(id).await?.is_none());
+
+    let statement = orm
+        .select_from("custom_json_soft_delete")
+        .select(CustomJsonSoftDelete::deleted_at.untyped())
+        .filter(CustomJsonSoftDelete::id.eq(id))
+        .build()?;
+    let stored: Option<(Option<sqlx::types::Json<AuditPayload>>,)> =
+        orm.fetch_optional(&statement).await?;
+    assert_eq!(stored.expect("soft-deleted row").0, Some(marker));
+
+    assert_eq!(repo.restore(id).await?, 1);
+    let restored = repo.find_by_id(id).await?.expect("restored row");
+    assert!(restored.deleted_at.is_none());
+
+    let mut second_model = CustomJsonSoftDelete {
+        id: None,
+        deleted_at: None,
+    };
+    repo.insert(&mut second_model).await?;
+    let second_id = second_model.id.expect("generated id");
+    let bulk_marker = sqlx::types::Json(AuditPayload {
+        timestamp: 1_798_876_800_456,
+        actor_tid: "d9428888-122b-11e1-b85c-61cd3cbb3210".to_owned(),
+        actor_id: 43,
+    });
+    assert_eq!(
+        repo.soft_delete_where(CustomJsonSoftDelete::id.eq(second_id), bulk_marker.clone())
+            .await?,
+        1
+    );
+    assert!(repo.find_by_id(second_id).await?.is_none());
+    let statement = orm
+        .select_from("custom_json_soft_delete")
+        .select(CustomJsonSoftDelete::deleted_at.untyped())
+        .filter(CustomJsonSoftDelete::id.eq(second_id))
+        .build()?;
+    let stored: Option<(Option<sqlx::types::Json<AuditPayload>>,)> =
+        orm.fetch_optional(&statement).await?;
+    assert_eq!(stored.expect("bulk soft-deleted row").0, Some(bulk_marker));
+    Ok(())
 }
 
 #[tokio::test]
 async fn sqlite_roundtrips_all_supported_scalar_model_types() -> Result<()> {
-    let orm = Orm::connect("sqlite::memory:")
+    let orm = Orm::<sqlx::Sqlite>::connect("sqlite::memory:")
         .await?
         .with_models(ModelRegistry::new().register::<SqlxTypeRoundtrip>());
     let repo = orm.repo::<SqlxTypeRoundtrip>()?;
@@ -109,20 +227,6 @@ async fn sqlite_roundtrips_all_supported_scalar_model_types() -> Result<()> {
         #[cfg(feature = "time")]
         time_datetime_utc: time::OffsetDateTime::from_unix_timestamp(1_793_869_200)
             .expect("valid timestamp"),
-        #[cfg(feature = "rust_decimal")]
-        decimal: "123456789.123456789".parse().expect("valid decimal"),
-        #[cfg(feature = "bigdecimal")]
-        big_decimal: "987654321.987654321".parse().expect("valid big decimal"),
-        #[cfg(any(feature = "ipnetwork", feature = "ipnet"))]
-        ip_addr: "203.0.113.8".parse().expect("valid IP address"),
-        #[cfg(feature = "ipnetwork")]
-        ip_network: "192.168.10.0/24".parse().expect("valid network"),
-        #[cfg(feature = "ipnet")]
-        ip_net: "2001:db8::/32".parse().expect("valid network"),
-        #[cfg(feature = "mac_address")]
-        mac_address: "01:23:45:67:89:ab".parse().expect("valid MAC address"),
-        #[cfg(feature = "bit-vec")]
-        bit_vec: bit_vec::BitVec::from_fn(5, |index| index % 2 == 0),
     };
 
     repo.insert(&mut model).await?;
@@ -158,21 +262,6 @@ async fn sqlite_roundtrips_all_supported_scalar_model_types() -> Result<()> {
         assert_eq!(stored.time_datetime, model.time_datetime);
         assert_eq!(stored.time_datetime_utc, model.time_datetime_utc);
     }
-    #[cfg(feature = "rust_decimal")]
-    assert_eq!(stored.decimal, model.decimal);
-    #[cfg(feature = "bigdecimal")]
-    assert_eq!(stored.big_decimal, model.big_decimal);
-    #[cfg(any(feature = "ipnetwork", feature = "ipnet"))]
-    assert_eq!(stored.ip_addr, model.ip_addr);
-    #[cfg(feature = "ipnetwork")]
-    assert_eq!(stored.ip_network, model.ip_network);
-    #[cfg(feature = "ipnet")]
-    assert_eq!(stored.ip_net, model.ip_net);
-    #[cfg(feature = "mac_address")]
-    assert_eq!(stored.mac_address, model.mac_address);
-    #[cfg(feature = "bit-vec")]
-    assert_eq!(stored.bit_vec, model.bit_vec);
-
     model.optional_small_int = Some(42);
     model.optional_json = None;
     repo.update(&mut model, None).await?;

@@ -2,8 +2,8 @@
 title = "afastorm Documentation"
 authors = ["ahriknow"]
 language = "en"
-src = "../src"
-description = "An SQLx-based Rust ORM with SQLite and PostgreSQL support."
+src = "src"
+description = "An SQLx-based Rust ORM with SQLite, PostgreSQL, and MySQL support."
 
 [rust]
 edition = "2024"

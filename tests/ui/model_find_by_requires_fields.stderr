@@ -1,0 +1,5 @@
+error: unexpected end of input, expected nested attribute
+ --> tests/ui/model_find_by_requires_fields.rs:4:15
+  |
+4 | #[orm(find_by())]
+  |               ^

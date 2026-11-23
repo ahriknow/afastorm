@@ -6,6 +6,108 @@ pub struct SchemaSnapshot {
     pub format_version: u32,
     pub driver: String,
     pub models: Vec<SchemaModel>,
+    #[serde(default)]
+    pub indexes: Vec<SchemaIndex>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SchemaIndex {
+    pub name: String,
+    pub create_sql: String,
+    pub drop_sql: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexDefinition {
+    pub table_name: String,
+    pub name: String,
+    pub columns: Vec<IndexColumn>,
+    pub unique: bool,
+    pub predicates: Vec<IndexPredicate>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexColumn {
+    pub name: String,
+    pub descending: bool,
+    pub operator_class: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IndexPredicate {
+    IsNull(String),
+    IsNotNull(String),
+    IsTrue(String),
+    IsFalse(String),
+}
+
+impl IndexDefinition {
+    pub fn new(name: impl Into<String>, table_name: impl Into<String>) -> Self {
+        Self {
+            table_name: table_name.into(),
+            name: name.into(),
+            columns: Vec::new(),
+            unique: false,
+            predicates: Vec::new(),
+        }
+    }
+
+    pub fn column(mut self, name: impl Into<String>) -> Self {
+        self.columns.push(IndexColumn {
+            name: name.into(),
+            descending: false,
+            operator_class: None,
+        });
+        self
+    }
+
+    pub fn column_desc(mut self, name: impl Into<String>) -> Self {
+        self.columns.push(IndexColumn {
+            name: name.into(),
+            descending: true,
+            operator_class: None,
+        });
+        self
+    }
+
+    pub fn column_with_operator_class(
+        mut self,
+        name: impl Into<String>,
+        operator_class: impl Into<String>,
+    ) -> Self {
+        self.columns.push(IndexColumn {
+            name: name.into(),
+            descending: false,
+            operator_class: Some(operator_class.into()),
+        });
+        self
+    }
+
+    pub fn unique(mut self) -> Self {
+        self.unique = true;
+        self
+    }
+
+    pub fn where_null(mut self, column: impl Into<String>) -> Self {
+        self.predicates.push(IndexPredicate::IsNull(column.into()));
+        self
+    }
+
+    pub fn where_not_null(mut self, column: impl Into<String>) -> Self {
+        self.predicates
+            .push(IndexPredicate::IsNotNull(column.into()));
+        self
+    }
+
+    pub fn where_true(mut self, column: impl Into<String>) -> Self {
+        self.predicates.push(IndexPredicate::IsTrue(column.into()));
+        self
+    }
+
+    pub fn where_false(mut self, column: impl Into<String>) -> Self {
+        self.predicates.push(IndexPredicate::IsFalse(column.into()));
+        self
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -52,6 +154,15 @@ pub enum FieldType {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FieldDefault {
+    Bool(bool),
+    Integer(i64),
+    String(&'static str),
+    Json(&'static str),
+    Uuid,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FieldInfo {
     pub rust_name: &'static str,
     pub column_name: &'static str,
@@ -64,16 +175,11 @@ pub struct FieldInfo {
     pub version: bool,
     pub auto_create: bool,
     pub auto_update: bool,
-    pub admin_label: Option<&'static str>,
-    pub admin_list: bool,
-    pub admin_detail: bool,
-    pub admin_create: bool,
-    pub admin_update: bool,
-    pub admin_filter: bool,
-    pub admin_search: bool,
-    pub admin_readonly: bool,
-    pub admin_hidden: bool,
+    pub default: Option<FieldDefault>,
+    pub generated_lowercase_of: Option<&'static str>,
     pub postgres_type: Option<&'static str>,
+    pub varchar_length: Option<u16>,
+    pub text: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,25 +190,25 @@ pub struct ModelInfo {
     pub primary_key: Option<&'static str>,
     pub soft_delete_field: Option<&'static str>,
     pub version_field: Option<&'static str>,
-    pub admin_label: Option<&'static str>,
-    pub admin_enabled: bool,
-    pub admin_list: bool,
-    pub admin_detail: bool,
-    pub admin_create: bool,
-    pub admin_update: bool,
-    pub admin_delete: bool,
+    pub ignore_migration: bool,
 }
 
-pub trait Model: Send + Sync + 'static {
+pub trait ModelMetadata: Send + Sync + 'static {
     const INFO: ModelInfo;
+}
 
-    fn from_orm_row(row: &crate::OrmRow) -> crate::Result<Self>
+pub trait Model<DB: crate::OrmDatabase>: ModelMetadata {
+    fn from_orm_row(row: &DB::Row) -> crate::Result<Self>
     where
         Self: Sized;
 
-    fn values(&self) -> Vec<(&'static str, crate::Value)>;
+    fn values(&self) -> Vec<(&'static str, crate::BindValue<DB>)>;
 
-    fn primary_key_value(&self) -> Option<crate::Value>;
+    fn primary_key_value(&self) -> Option<crate::BindValue<DB>>;
+
+    fn primary_key_is_none(&self) -> bool {
+        false
+    }
 
     fn set_generated_primary_key(&mut self, id: i64);
 

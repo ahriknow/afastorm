@@ -63,8 +63,9 @@ cargo run --no-default-features --features derive,sqlite,migrate --bin afastorm 
 `_afastorm_migrations` 跟踪表。独立 CLI 不会加载应用配置文件，并拒绝 `--config`。
 
 runner 按文件名/版本顺序执行未运行的迁移，并记录成功版本。SQLite 和 PostgreSQL 的每个迁移
-（包括跟踪记录）都在单独事务中执行。回滚会事务性地执行对应 `.down.sql` 并删除跟踪记录；
+（包括跟踪记录）都在单独事务中执行；MySQL 迁移也使用同一事务流程。回滚会事务性地执行对应 `.down.sql` 并删除跟踪记录；
 缺少 down 文件或 SQL 执行失败都会报告错误。
 
-需要与框架命令集成时可调用公开的 `migration` API。后端差异见[SQLite 类型](./sqlite.md)和
-[PostgreSQL 类型](./postgres.md)。
+需要与框架命令集成时可调用公开的 `migration` API。后端差异见[SQLite 类型](./sqlite.md)、
+[PostgreSQL 类型](./postgres.md)和[MySQL 类型](./mysql.md)。CLI 对 `mysql://`、`postgres://`
+`postgresql://` 和 `sqlite://` 数据库地址进行编译期支持检查与路由。

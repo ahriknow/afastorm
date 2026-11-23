@@ -9,18 +9,18 @@ required-features = ["migrate"]
 
 [package]
 name = "afastorm"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 rust-version = "1.94"
 authors = ["ahriknow <ahriknow@ahriknow.com>"]
 license = "MIT"
-description = "A framework-independent SQLx ORM with typed models, migrations, soft deletes, optimistic locking, and SQLite/PostgreSQL support."
+description = "A framework-independent SQLx ORM with typed models, migrations, soft deletes, optimistic locking, and SQLite/PostgreSQL/MySQL support."
 repository = "https://github.com/ahriknow/afastorm"
 homepage = "https://github.com/ahriknow/afastorm"
 documentation = "https://docs.rs/afastorm"
 readme = "README.md"
 exclude = ["/target/**", "/docs/book/**"]
-keywords = ["orm", "sqlx", "postgres", "sqlite", "database"]
+keywords = ["orm", "sqlx", "postgres", "sqlite", "mysql"]
 categories = ["database", "asynchronous"]
 
 [package.metadata.docs.rs]
@@ -31,6 +31,8 @@ default = ["derive", "sqlite"]
 derive = ["dep:afastorm-derive"]
 sqlite = ["sqlx/sqlite"]
 postgres = ["sqlx/postgres"]
+mysql = ["sqlx/mysql"]
+mysql-rsa = ["mysql", "sqlx/mysql-rsa"]
 migrate = []
 uuid = ["dep:uuid", "sqlx/uuid"]
 chrono = ["dep:chrono", "sqlx/chrono"]
@@ -43,10 +45,10 @@ mac_address = ["dep:mac_address", "sqlx/mac_address", "postgres"]
 bit-vec = ["dep:bit-vec", "sqlx/bit-vec", "postgres"]
 
 [dependencies]
-afastorm-derive = { version = "0.0.1", path = "afastorm-derive", optional = true }
+afastorm-derive = { version = "0.0.2", path = "afastorm-derive", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "any", "macros", "json"], optional = false }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "macros", "json"], optional = false }
 tokio = { version = "1", features = ["rt", "macros"] }
 uuid = { version = "1", optional = true }
 chrono = { version = "0.4", optional = true }

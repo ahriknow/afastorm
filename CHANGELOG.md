@@ -3,6 +3,20 @@
 Notable changes to afastorm are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.0.2] - 2026-11-23
+
+- Added native SQLx MySQL support with `mysql` and `MysqlDialect`.
+- Added MySQL migration, CLI, CRUD, transaction, JSON, and scalar type integration tests.
+- Added `#[orm(ignore)]` for application-only model fields; ignored fields must implement `Default`.
+- Added compile-time validation coverage for `find_by`, `find_json`, and ignored-field attributes.
+- Expanded cross-backend ORM tests for generated lookups, ignored fields, indexes, joins, conditions,
+  pagination, and transaction behavior.
+- Added `is_false()` to boolean field conditions.
+- Exposed the opt-in `mysql-rsa` Cargo feature for MySQL authentication without TLS.
+- Set MySQL decimal columns to `DECIMAL(65, 30)` to preserve fractional values.
+- Documented ORM joins, ignored fields, finder constraints, and registry indexes in English and
+  Simplified Chinese guides.
+
 ## [0.0.1] - 2026-11-05
 
 ### Added
@@ -22,13 +36,12 @@ Notable changes to afastorm are documented here. This project follows
   bit-vector support.
 - PostgreSQL array and range wrappers.
 - A `Dialect` trait for custom dialect integrations through SQLx `Any`.
-- Optional admin metadata for model and field labels and capabilities.
 - English and Simplified Chinese guides, plus SQLite and PostgreSQL type references.
 
 ### Notes
 
-- The admin metadata is intended for application integrations; afastorm does not include or serve
-  an admin UI and does not enforce authorization.
+- HTTP administration metadata, rendering, and authorization are intentionally outside afastorm;
+  framework-specific integrations should own those concerns.
 - Migration generation intentionally supports a limited set of schema changes. Review generated
   migrations and use manual SQL for unsupported or potentially destructive changes.
 - Arbitrary custom Rust/SQLx model field codecs and PostgreSQL user-defined enum/composite fields

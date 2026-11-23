@@ -2,12 +2,22 @@ use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use std::collections::{HashMap, HashSet};
 use syn::ext::IdentExt;
+use syn::spanned::Spanned;
 use syn::{
     Attribute, Data, DeriveInput, Fields, LitStr, Token, Type,
     parse::{Parse, ParseStream},
     parse_macro_input,
     punctuated::Punctuated,
 };
+
+#[derive(Clone)]
+enum DefaultSpec {
+    Bool(bool),
+    Integer(i64),
+    String(String),
+    Json(String),
+    Uuid,
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum FindJsonOperation {
@@ -123,16 +133,10 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     };
 
     let mut table = snake_case(&ident.to_string());
-    let mut admin_label = None;
-    let mut admin_enabled = false;
-    let mut admin_list = false;
-    let mut admin_detail = false;
-    let mut admin_create = false;
-    let mut admin_update = false;
-    let mut admin_delete = false;
     let mut primary_key = None;
     let mut soft_delete = None;
     let mut version_field = None;
+    let mut ignore_migration = false;
     let mut model_find_by = Vec::new();
     let mut model_find_json = Vec::new();
     for attr in input
@@ -143,26 +147,26 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         parse_model_attr(
             attr,
             &mut table,
-            &mut admin_label,
-            &mut admin_enabled,
-            &mut admin_list,
-            &mut admin_detail,
-            &mut admin_create,
-            &mut admin_update,
-            &mut admin_delete,
             &mut model_find_by,
             &mut model_find_json,
+            &mut ignore_migration,
         )?;
     }
 
     let mut metadata = Vec::new();
     let mut value_exprs = Vec::new();
     let mut row_fields = Vec::new();
+    let mut sqlx_field_types = Vec::new();
     let mut field_proxies = Vec::new();
     let mut find_by_fields = HashMap::new();
     let mut field_find_by = Vec::new();
     let mut find_json_fields = HashMap::new();
+    let mut field_column_names = HashSet::new();
+    let mut generated_sources = Vec::new();
+    let mut ignored_field_bounds = Vec::new();
+    let mut row_field_index: usize = 0;
     let mut primary_key_value = quote!(None);
+    let mut primary_key_is_none = quote!(false);
     let mut set_key = quote!({});
     let mut version_getter = quote!(None);
     let mut increment_version = quote!({});
@@ -180,15 +184,14 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let mut auto_create = false;
         let mut auto_update = false;
         let mut find_by = false;
-        let mut admin_label = None;
-        let mut admin_list = false;
-        let mut admin_detail = false;
-        let mut admin_create = false;
-        let mut admin_update = false;
-        let mut admin_filter = false;
-        let mut admin_search = false;
-        let mut admin_readonly = false;
-        let mut admin_hidden = false;
+        let mut ignore = false;
+        let mut has_non_ignore_attribute = false;
+        let mut default = None;
+        let mut generated_lowercase_of = None;
+        let mut json_override = false;
+        let mut postgres_type_override = None;
+        let mut varchar_length = None;
+        let mut text = false;
         for attr in field
             .attrs
             .iter()
@@ -205,19 +208,89 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 &mut auto_create,
                 &mut auto_update,
                 &mut find_by,
-                &mut admin_label,
-                &mut admin_list,
-                &mut admin_detail,
-                &mut admin_create,
-                &mut admin_update,
-                &mut admin_filter,
-                &mut admin_search,
-                &mut admin_readonly,
-                &mut admin_hidden,
+                &mut ignore,
+                &mut has_non_ignore_attribute,
+                &mut default,
+                &mut generated_lowercase_of,
+                &mut json_override,
+                &mut postgres_type_override,
+                &mut varchar_length,
+                &mut text,
             )?;
         }
 
-        let (field_type, option_inner) = field_type(&field.ty)?;
+        if ignore {
+            if has_non_ignore_attribute {
+                return Err(syn::Error::new_spanned(
+                    &field.ty,
+                    "`ignore` cannot be combined with other ORM field attributes",
+                ));
+            }
+            let ignored_type = field.ty;
+            ignored_field_bounds.push(quote!(#ignored_type: ::core::default::Default));
+            row_fields.push(quote! {
+                #field_ident: ::core::default::Default::default()
+            });
+            continue;
+        }
+
+        let (field_type, option_inner) = field_type(&field.ty, json_override)?;
+        if (varchar_length.is_some() || text) && (field_type != "String" || option_inner.is_some())
+        {
+            return Err(syn::Error::new_spanned(
+                &field.ty,
+                "`length` and `text` require a non-optional String field",
+            ));
+        }
+        if varchar_length.is_some() && text {
+            return Err(syn::Error::new_spanned(
+                &field.ty,
+                "`length` cannot be combined with `text`",
+            ));
+        }
+        if let Some(default) = &default {
+            let valid = match default {
+                DefaultSpec::Bool(_) => field_type == "Bool",
+                DefaultSpec::Integer(_) => matches!(field_type.as_str(), "I16" | "I32" | "I64"),
+                DefaultSpec::String(_) => field_type == "String",
+                DefaultSpec::Json(_) => field_type == "Json",
+                DefaultSpec::Uuid => field_type == "Uuid",
+            };
+            if !valid || option_inner.is_some() {
+                return Err(syn::Error::new_spanned(
+                    &field.ty,
+                    "field default does not match the non-optional field type",
+                ));
+            }
+        }
+        if default.is_some() && (auto_create || auto_update) {
+            return Err(syn::Error::new_spanned(
+                &field.ty,
+                "explicit defaults cannot be combined with auto_create or auto_update",
+            ));
+        }
+        if let Some(source) = &generated_lowercase_of {
+            if field_type != "String" || option_inner.is_some() {
+                return Err(syn::Error::new_spanned(
+                    &field.ty,
+                    "generated_lowercase_of requires a non-optional String field",
+                ));
+            }
+            generated_sources.push(source.clone());
+        }
+        if generated_lowercase_of.is_some()
+            && (default.is_some() || auto_create || auto_update || primary || auto_increment)
+        {
+            return Err(syn::Error::new_spanned(
+                &field.ty,
+                "generated columns cannot have defaults, automatic timestamps, or primary keys",
+            ));
+        }
+        field_column_names.insert(column_name.clone());
+        sqlx_field_types.push(field.ty.clone());
+        if let Some(inner) = &option_inner {
+            sqlx_field_types.push(inner.clone());
+        }
         find_json_fields.insert(
             field_ident.unraw().to_string(),
             (
@@ -226,19 +299,48 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 field_type == "Json",
             ),
         );
-        let postgres_type_name = postgres_field_type(&field.ty);
-        if type_container(&field.ty).is_some() && postgres_type_name.is_none() {
+        let inferred_postgres_type = postgres_field_type(&field.ty);
+        if type_container(&field.ty).is_some()
+            && inferred_postgres_type.is_none()
+            && postgres_type_override.is_none()
+        {
             return Err(syn::Error::new_spanned(
                 &field.ty,
                 "unsupported PostgreSQL array or range element type",
             ));
         }
-        let postgres_type = postgres_type_name
-            .map(|database_type| quote!(Some(#database_type)))
+        let postgres_type = match (postgres_type_override, inferred_postgres_type) {
+            (Some(database_type), _) => quote!(Some(#database_type)),
+            (None, Some(database_type)) => quote!(Some(#database_type)),
+            (None, None) => quote!(None),
+        };
+        let varchar_length = match varchar_length {
+            Some(length) => quote!(Some(#length)),
+            None => quote!(None),
+        };
+        let default_value = match default {
+            Some(DefaultSpec::Bool(value)) => {
+                quote!(Some(::afastorm::FieldDefault::Bool(#value)))
+            }
+            Some(DefaultSpec::Integer(value)) => {
+                quote!(Some(::afastorm::FieldDefault::Integer(#value)))
+            }
+            Some(DefaultSpec::String(value)) => {
+                quote!(Some(::afastorm::FieldDefault::String(#value)))
+            }
+            Some(DefaultSpec::Json(value)) => {
+                quote!(Some(::afastorm::FieldDefault::Json(#value)))
+            }
+            Some(DefaultSpec::Uuid) => quote!(Some(::afastorm::FieldDefault::Uuid)),
+            None => quote!(None),
+        };
+        let generated_lowercase = generated_lowercase_of
+            .map(|source| quote!(Some(#source)))
             .unwrap_or_else(|| quote!(None));
         row_fields.push(quote! {
-            #field_ident: ::afastorm::OrmDecode::decode(row, #column_name)?
+            #field_ident: <__AfastormDB as ::afastorm::OrmDatabase>::decode(row, #row_field_index)?
         });
+        row_field_index += 1;
         let proxy_type = option_inner.clone().unwrap_or_else(|| field.ty.clone());
         field_proxies.push(quote! {
             #[allow(non_upper_case_globals)]
@@ -323,9 +425,6 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             _ => unreachable!("field type is validated by field_type"),
         };
         let nullable = nullable && !auto_increment;
-        let admin_label = admin_label
-            .map(|label| quote!(Some(#label)))
-            .unwrap_or_else(|| quote!(None));
         metadata.push(quote! {
             ::afastorm::FieldInfo {
                 rust_name: #rust_name,
@@ -339,46 +438,30 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 version: #version,
                 auto_create: #auto_create,
                 auto_update: #auto_update,
-                admin_label: #admin_label,
-                admin_list: #admin_list,
-                admin_detail: #admin_detail,
-                admin_create: #admin_create,
-                admin_update: #admin_update,
-                admin_filter: #admin_filter,
-                admin_search: #admin_search,
-                admin_readonly: #admin_readonly,
-                admin_hidden: #admin_hidden,
+                default: #default_value,
+                generated_lowercase_of: #generated_lowercase,
                 postgres_type: #postgres_type,
+                varchar_length: #varchar_length,
+                text: #text,
             }
         });
 
-        let value_expr = if let Some(inner_type) = &option_inner {
-            quote! {
-                (
-                    #rust_name,
-                    match &self.#field_ident {
-                        Some(value) => ::afastorm::IntoValue::into_value(value.clone()),
-                        None => <#inner_type as ::afastorm::IntoValue>::null_value(),
-                    }
-                )
-            }
-        } else {
-            quote! {
-                (#rust_name, ::afastorm::IntoValue::into_value(self.#field_ident.clone()))
-            }
+        let value_expr = quote! {
+            (#rust_name, ::afastorm::BindValue::new(self.#field_ident.clone()))
         };
         value_exprs.push(value_expr);
 
         if primary {
             primary_key_value = if option_inner.is_some() {
+                primary_key_is_none = quote!(self.#field_ident.is_none());
                 quote! {
                     self.#field_ident.as_ref().map(|value| {
-                        ::afastorm::IntoValue::into_value(value.clone())
+                        ::afastorm::BindValue::new(value.clone())
                     })
                 }
             } else {
                 quote! {
-                    Some(::afastorm::IntoValue::into_value(self.#field_ident.clone()))
+                    Some(::afastorm::BindValue::new(self.#field_ident.clone()))
                 }
             };
             if auto_increment {
@@ -404,6 +487,15 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
     }
 
+    for source in generated_sources {
+        if !field_column_names.contains(&source) {
+            return Err(syn::Error::new(
+                ident.span(),
+                format!("generated column source `{source}` is not a model column"),
+            ));
+        }
+    }
+
     let primary_key = primary_key
         .map(|column| quote!(Some(#column)))
         .unwrap_or_else(|| quote!(None));
@@ -413,9 +505,17 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let version = version_field
         .map(|column| quote!(Some(#column)))
         .unwrap_or_else(|| quote!(None));
-    let admin_label = admin_label
-        .map(|label| quote!(Some(#label)))
-        .unwrap_or_else(|| quote!(None));
+    let sqlx_field_bounds = sqlx_field_types
+        .iter()
+        .map(|field_type| {
+            quote! {
+            #field_type: Clone + Send + Sync + 'static
+                + ::afastorm::sqlx::Type<__AfastormDB>
+                + for<'__q> ::afastorm::sqlx::Encode<'__q, __AfastormDB>
+                + for<'__r> ::afastorm::sqlx::Decode<'__r, __AfastormDB>
+            }
+        })
+        .collect::<Vec<_>>();
 
     let mut find_by_specs = field_find_by;
     for fields in model_find_by {
@@ -493,7 +593,18 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 #(#find_by_trait_methods)*
             }
 
-            impl #find_by_trait for ::afastorm::Repository<#ident> {
+            impl<__AfastormDB: ::afastorm::OrmDatabase>
+                #find_by_trait for ::afastorm::Repository<#ident, __AfastormDB>
+            where
+                <__AfastormDB as ::afastorm::OrmDatabase>::SqlxArguments:
+                    ::afastorm::sqlx::Arguments<Database = __AfastormDB>
+                    + ::afastorm::sqlx::IntoArguments<__AfastormDB>,
+                for<'__c> &'__c mut <__AfastormDB as ::afastorm::Database>::Connection:
+                    ::afastorm::sqlx::Executor<'__c, Database = __AfastormDB>,
+                #(#sqlx_field_bounds,)*
+                #(#ignored_field_bounds,)*
+                #ident: ::afastorm::Model<__AfastormDB>,
+            {
                 #(#find_by_impl_methods)*
             }
         }
@@ -538,25 +649,21 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             .join("_");
         for operation in find_json.operations {
             let (suffix, arg_type, value_expr) = match operation {
-                FindJsonOperation::Eq => (
-                    "eq",
-                    quote!(::serde_json::Value),
-                    quote!(::afastorm::Value::Json(find_json_value)),
-                ),
-                FindJsonOperation::Ne => (
-                    "ne",
-                    quote!(::serde_json::Value),
-                    quote!(::afastorm::Value::Json(find_json_value)),
-                ),
+                FindJsonOperation::Eq => {
+                    ("eq", quote!(::serde_json::Value), quote!(find_json_value))
+                }
+                FindJsonOperation::Ne => {
+                    ("ne", quote!(::serde_json::Value), quote!(find_json_value))
+                }
                 FindJsonOperation::Contains => (
                     "contains",
                     quote!(::serde_json::Value),
-                    quote!(::afastorm::Value::Json(find_json_value)),
+                    quote!(find_json_value),
                 ),
                 FindJsonOperation::HasKey => (
                     "has_key",
                     quote!(String),
-                    quote!(::afastorm::Value::String(find_json_value)),
+                    quote!(::serde_json::Value::String(find_json_value)),
                 ),
                 FindJsonOperation::HasAnyKeys | FindJsonOperation::HasAllKeys => {
                     let json_value = quote! {
@@ -574,7 +681,7 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                             "has_all_keys"
                         },
                         quote!(Vec<String>),
-                        quote!(::afastorm::Value::Json(#json_value)),
+                        quote!(#json_value),
                     )
                 }
                 FindJsonOperation::Gt
@@ -590,9 +697,7 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     (
                         suffix,
                         quote!(::serde_json::Number),
-                        quote!(::afastorm::Value::Json(::serde_json::Value::Number(
-                            find_json_value
-                        ))),
+                        quote!(::serde_json::Value::Number(find_json_value)),
                     )
                 }
                 FindJsonOperation::Like
@@ -608,7 +713,7 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     (
                         suffix,
                         quote!(String),
-                        quote!(::afastorm::Value::String(find_json_value)),
+                        quote!(::serde_json::Value::String(find_json_value)),
                     )
                 }
             };
@@ -672,14 +777,25 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 #(#find_json_trait_methods)*
             }
 
-            impl #find_json_trait for ::afastorm::Repository<#ident> {
+            impl<__AfastormDB: ::afastorm::OrmDatabase>
+                #find_json_trait for ::afastorm::Repository<#ident, __AfastormDB>
+            where
+                <__AfastormDB as ::afastorm::OrmDatabase>::SqlxArguments:
+                    ::afastorm::sqlx::Arguments<Database = __AfastormDB>
+                    + ::afastorm::sqlx::IntoArguments<__AfastormDB>,
+                for<'__c> &'__c mut <__AfastormDB as ::afastorm::Database>::Connection:
+                    ::afastorm::sqlx::Executor<'__c, Database = __AfastormDB>,
+                #(#sqlx_field_bounds,)*
+                #(#ignored_field_bounds,)*
+                #ident: ::afastorm::Model<__AfastormDB>,
+            {
                 #(#find_json_impl_methods)*
             }
         }
     };
 
     let expanded = quote! {
-        impl ::afastorm::Model for #ident {
+        impl ::afastorm::ModelMetadata for #ident {
             const INFO: ::afastorm::ModelInfo = ::afastorm::ModelInfo {
                 rust_name: stringify!(#ident),
                 table_name: #table,
@@ -687,29 +803,32 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 primary_key: #primary_key,
                 soft_delete_field: #soft_delete,
                 version_field: #version,
-                admin_label: #admin_label,
-                admin_enabled: #admin_enabled,
-                admin_list: #admin_list,
-                admin_detail: #admin_detail,
-                admin_create: #admin_create,
-                admin_update: #admin_update,
-                admin_delete: #admin_delete,
+                ignore_migration: #ignore_migration,
             };
+        }
 
-            fn from_orm_row(row: &::afastorm::OrmRow) -> ::afastorm::Result<Self> {
+        impl<__AfastormDB: ::afastorm::OrmDatabase> ::afastorm::Model<__AfastormDB> for #ident
+        where
+            #(#sqlx_field_bounds,)*
+            #(#ignored_field_bounds,)*
+        {
+            fn from_orm_row(row: &<__AfastormDB as ::afastorm::Database>::Row) -> ::afastorm::Result<Self> {
                 Ok(Self {
                     #(#row_fields),*
                 })
             }
 
-            fn values(&self) -> Vec<(&'static str, ::afastorm::Value)> {
+            fn values(&self) -> Vec<(&'static str, ::afastorm::BindValue<__AfastormDB>)> {
                 vec![#(#value_exprs),*]
             }
 
-            fn primary_key_value(&self) -> Option<::afastorm::Value> {
+            fn primary_key_value(&self) -> Option<::afastorm::BindValue<__AfastormDB>> {
                 #primary_key_value
             }
 
+            fn primary_key_is_none(&self) -> bool {
+                #primary_key_is_none
+            }
             fn set_generated_primary_key(&mut self, id: i64) {
                 #set_key
             }
@@ -728,6 +847,16 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
 
         impl #ident {
+            pub const INFO: ::afastorm::ModelInfo = ::afastorm::ModelInfo {
+                rust_name: stringify!(#ident),
+                table_name: #table,
+                fields: &[#(#metadata),*],
+                primary_key: #primary_key,
+                soft_delete_field: #soft_delete,
+                version_field: #version,
+                ignore_migration: #ignore_migration,
+            };
+
             #(#field_proxies)*
         }
 
@@ -741,39 +870,15 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 fn parse_model_attr(
     attr: &Attribute,
     table: &mut String,
-    admin_label: &mut Option<String>,
-    admin_enabled: &mut bool,
-    admin_list: &mut bool,
-    admin_detail: &mut bool,
-    admin_create: &mut bool,
-    admin_update: &mut bool,
-    admin_delete: &mut bool,
     find_by: &mut Vec<Vec<syn::Ident>>,
     find_json: &mut Vec<FindJsonArguments>,
+    ignore_migration: &mut bool,
 ) -> syn::Result<()> {
     attr.parse_nested_meta(|meta| {
         if meta.path.is_ident("table") {
-            *table = meta.value()?.parse::<LitStr>()?.value();
-        } else if meta.path.is_ident("admin") {
-            *admin_enabled = true;
-            meta.parse_nested_meta(|nested| {
-                if nested.path.is_ident("label") {
-                    *admin_label = Some(nested.value()?.parse::<LitStr>()?.value());
-                } else if nested.path.is_ident("list") {
-                    *admin_list = true;
-                } else if nested.path.is_ident("detail") {
-                    *admin_detail = true;
-                } else if nested.path.is_ident("create") {
-                    *admin_create = true;
-                } else if nested.path.is_ident("update") {
-                    *admin_update = true;
-                } else if nested.path.is_ident("delete") {
-                    *admin_delete = true;
-                } else {
-                    return Err(nested.error("unsupported model admin option"));
-                }
-                Ok(())
-            })?;
+            let value = meta.value()?.parse::<LitStr>()?.value();
+            validate_identifier(&value, meta.path.span(), "table")?;
+            *table = value;
         } else if meta.path.is_ident("find_by") {
             let mut fields = Vec::new();
             meta.parse_nested_meta(|nested| {
@@ -789,6 +894,9 @@ fn parse_model_attr(
             find_by.push(fields);
         } else if meta.path.is_ident("find_json") {
             find_json.push(meta.input.parse::<FindJsonArguments>()?);
+        } else if meta.path.is_ident("ignore_migration") {
+            reject_option_value(&meta, "ignore_migration")?;
+            *ignore_migration = true;
         } else {
             return Err(meta.error("unsupported model attribute"));
         }
@@ -808,60 +916,114 @@ fn parse_field_attr(
     auto_create: &mut bool,
     auto_update: &mut bool,
     find_by: &mut bool,
-    admin_label: &mut Option<String>,
-    admin_list: &mut bool,
-    admin_detail: &mut bool,
-    admin_create: &mut bool,
-    admin_update: &mut bool,
-    admin_filter: &mut bool,
-    admin_search: &mut bool,
-    admin_readonly: &mut bool,
-    admin_hidden: &mut bool,
+    ignore: &mut bool,
+    has_non_ignore_attribute: &mut bool,
+    default: &mut Option<DefaultSpec>,
+    generated_lowercase_of: &mut Option<String>,
+    json_override: &mut bool,
+    postgres_type: &mut Option<String>,
+    varchar_length: &mut Option<u16>,
+    text: &mut bool,
 ) -> syn::Result<()> {
     attr.parse_nested_meta(|meta| {
-        if meta.path.is_ident("column") {
-            *column = meta.value()?.parse::<LitStr>()?.value();
+        if meta.path.is_ident("ignore") {
+            reject_option_value(&meta, "ignore")?;
+            *ignore = true;
+        } else if meta.path.is_ident("column") {
+            *has_non_ignore_attribute = true;
+            let value = meta.value()?.parse::<LitStr>()?.value();
+            validate_identifier(&value, meta.path.span(), "column")?;
+            *column = value;
         } else if meta.path.is_ident("primary_key") {
+            *has_non_ignore_attribute = true;
+            reject_option_value(&meta, "primary_key")?;
             *primary = true;
         } else if meta.path.is_ident("auto_increment") {
+            *has_non_ignore_attribute = true;
+            reject_option_value(&meta, "auto_increment")?;
             *auto_increment = true;
         } else if meta.path.is_ident("unique") {
+            *has_non_ignore_attribute = true;
+            reject_option_value(&meta, "unique")?;
             *unique = true;
+        } else if meta.path.is_ident("length") {
+            *has_non_ignore_attribute = true;
+            let value = meta
+                .value()?
+                .parse::<syn::LitInt>()?
+                .base10_parse::<u16>()?;
+            if value == 0 {
+                return Err(meta.error("`length` must be at least 1"));
+            }
+            if value > 16383 {
+                return Err(meta.error("`length` must not exceed 16383"));
+            }
+            *varchar_length = Some(value);
+        } else if meta.path.is_ident("text") {
+            *has_non_ignore_attribute = true;
+            reject_option_value(&meta, "text")?;
+            *text = true;
         } else if meta.path.is_ident("soft_delete") {
+            *has_non_ignore_attribute = true;
+            reject_option_value(&meta, "soft_delete")?;
             *soft_delete = true;
         } else if meta.path.is_ident("version") {
+            *has_non_ignore_attribute = true;
+            reject_option_value(&meta, "version")?;
             *version = true;
         } else if meta.path.is_ident("auto_create") {
+            *has_non_ignore_attribute = true;
+            reject_option_value(&meta, "auto_create")?;
             *auto_create = true;
         } else if meta.path.is_ident("auto_update") {
+            *has_non_ignore_attribute = true;
+            reject_option_value(&meta, "auto_update")?;
             *auto_update = true;
         } else if meta.path.is_ident("find_by") {
+            *has_non_ignore_attribute = true;
+            reject_option_value(&meta, "find_by")?;
             *find_by = true;
-        } else if meta.path.is_ident("admin") {
-            meta.parse_nested_meta(|nested| {
-                if nested.path.is_ident("label") {
-                    *admin_label = Some(nested.value()?.parse::<LitStr>()?.value());
-                } else if nested.path.is_ident("list") {
-                    *admin_list = true;
-                } else if nested.path.is_ident("detail") {
-                    *admin_detail = true;
-                } else if nested.path.is_ident("create") {
-                    *admin_create = true;
-                } else if nested.path.is_ident("update") {
-                    *admin_update = true;
-                } else if nested.path.is_ident("filter") {
-                    *admin_filter = true;
-                } else if nested.path.is_ident("search") {
-                    *admin_search = true;
-                } else if nested.path.is_ident("readonly") {
-                    *admin_readonly = true;
-                } else if nested.path.is_ident("hidden") {
-                    *admin_hidden = true;
-                } else {
-                    return Err(nested.error("unsupported field admin option"));
-                }
-                Ok(())
-            })?;
+        } else if meta.path.is_ident("default_bool") {
+            *has_non_ignore_attribute = true;
+            set_default(
+                attr,
+                default,
+                DefaultSpec::Bool(meta.value()?.parse::<syn::LitBool>()?.value),
+            )?;
+        } else if meta.path.is_ident("default_int") {
+            *has_non_ignore_attribute = true;
+            let value = meta
+                .value()?
+                .parse::<syn::LitInt>()?
+                .base10_parse::<i64>()?;
+            set_default(attr, default, DefaultSpec::Integer(value))?;
+        } else if meta.path.is_ident("default_string") {
+            *has_non_ignore_attribute = true;
+            let value = meta.value()?.parse::<LitStr>()?.value();
+            set_default(attr, default, DefaultSpec::String(value))?;
+        } else if meta.path.is_ident("default_json") {
+            *has_non_ignore_attribute = true;
+            let value = meta.value()?.parse::<LitStr>()?.value();
+            set_default(attr, default, DefaultSpec::Json(value))?;
+        } else if meta.path.is_ident("default_uuid") {
+            *has_non_ignore_attribute = true;
+            reject_option_value(&meta, "default_uuid")?;
+            set_default(attr, default, DefaultSpec::Uuid)?;
+        } else if meta.path.is_ident("generated_lowercase_of") {
+            *has_non_ignore_attribute = true;
+            let source = meta.value()?.parse::<LitStr>()?.value();
+            validate_identifier(&source, meta.path.span(), "generated source column")?;
+            *generated_lowercase_of = Some(source);
+        } else if meta.path.is_ident("json") {
+            *has_non_ignore_attribute = true;
+            reject_option_value(&meta, "json")?;
+            *json_override = true;
+        } else if meta.path.is_ident("find_json") {
+            return Err(meta.error("find_json is only supported as a model-level attribute"));
+        } else if meta.path.is_ident("postgres_type") {
+            *has_non_ignore_attribute = true;
+            let value = meta.value()?.parse::<LitStr>()?.value();
+            *postgres_type = Some(value);
         } else {
             return Err(meta.error("unsupported field attribute"));
         }
@@ -876,7 +1038,42 @@ fn parse_field_attr(
     Ok(())
 }
 
-fn field_type(ty: &Type) -> syn::Result<(String, Option<Type>)> {
+fn set_default(
+    attr: &Attribute,
+    default: &mut Option<DefaultSpec>,
+    value: DefaultSpec,
+) -> syn::Result<()> {
+    if default.replace(value).is_some() {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "a field may declare only one default",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_option_value(meta: &syn::meta::ParseNestedMeta<'_>, name: &str) -> syn::Result<()> {
+    if meta.input.peek(Token![=]) || meta.input.peek(syn::token::Paren) {
+        return Err(meta.error(format!("`{name}` does not accept a value")));
+    }
+    Ok(())
+}
+
+fn validate_identifier(value: &str, span: proc_macro2::Span, name: &str) -> syn::Result<()> {
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(syn::Error::new(
+            span,
+            format!("`{name}` must contain only ASCII letters, digits, or underscores"),
+        ));
+    }
+    Ok(())
+}
+
+fn field_type(ty: &Type, json_override: bool) -> syn::Result<(String, Option<Type>)> {
     let (inner, optional) = if let Type::Path(path) = ty {
         let segment = path
             .path
@@ -897,6 +1094,15 @@ fn field_type(ty: &Type) -> syn::Result<(String, Option<Type>)> {
     } else {
         return Err(syn::Error::new_spanned(ty, "unsupported model field type"));
     };
+    if json_override {
+        if type_container(ty).is_some() {
+            return Err(syn::Error::new_spanned(
+                ty,
+                "json cannot be combined with PostgreSQL array or range fields",
+            ));
+        }
+        return Ok(("Json".to_owned(), optional));
+    }
     let (name, is_json_value) = match inner {
         Type::Path(path) => (
             path.path.segments.last().unwrap().ident.to_string(),
@@ -912,7 +1118,7 @@ fn field_type(ty: &Type) -> syn::Result<(String, Option<Type>)> {
     };
     let container = type_container(ty);
     let kind = match container.as_deref() {
-        Some("PgArray") => "PostgresArray",
+        Some("PgArray" | "Vec") => "PostgresArray",
         Some("PgRange") => "PostgresRange",
         _ => match name.as_str() {
             "bool" => "Bool",
@@ -961,6 +1167,9 @@ fn type_container(ty: &Type) -> Option<String> {
         };
         return type_container(inner);
     }
+    if segment.ident == "Vec" && !is_bytes(ty) {
+        return Some("Vec".to_owned());
+    }
     matches!(segment.ident.to_string().as_str(), "PgArray" | "PgRange")
         .then(|| segment.ident.to_string())
 }
@@ -979,7 +1188,7 @@ fn postgres_field_type(ty: &Type) -> Option<String> {
         };
         return postgres_field_type(inner);
     }
-    let is_array = segment.ident == "PgArray";
+    let is_array = segment.ident == "PgArray" || segment.ident == "Vec" && !is_bytes(ty);
     let is_range = segment.ident == "PgRange";
     if !is_array && !is_range {
         return None;

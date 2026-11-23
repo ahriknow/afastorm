@@ -1,0 +1,5 @@
+error: `length` and `text` require a non-optional String field
+ --> tests/ui/string_text_requires_string.rs:6:9
+  |
+6 |     id: i64,
+  |         ^^^

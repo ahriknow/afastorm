@@ -1,4 +1,4 @@
-use crate::{Error, FieldInfo, FieldType, JsonOperator, Result, Value};
+use crate::{Error, FieldInfo, FieldType, Result};
 
 pub trait Dialect: Send + Sync + 'static {
     fn name(&self) -> &'static str;
@@ -8,31 +8,15 @@ pub trait Dialect: Send + Sync + 'static {
         self.placeholder(index)
     }
 
-    fn placeholder_for_value(&self, index: usize, value: &Value) -> Result<String> {
-        Ok(self.placeholder_for(index, value.field_type()))
-    }
     fn column_type(&self, field_type: FieldType) -> &'static str;
     fn column_type_for_field(&self, field: &FieldInfo) -> Result<String> {
         Ok(self.column_type(field.field_type).to_owned())
     }
     fn auto_increment_primary_key(&self) -> &'static str;
     fn boolean_default(&self, value: bool) -> &'static str;
+    fn uuid_default(&self) -> &'static str;
     fn current_value(&self, _: FieldType) -> &'static str {
         "CURRENT_TIMESTAMP"
-    }
-
-    fn render_json_lookup(
-        &self,
-        _: &str,
-        _: &[&str],
-        _: JsonOperator,
-        _: &Value,
-        _: &mut Vec<Value>,
-    ) -> Result<String> {
-        Err(Error::Query(format!(
-            "JSON path queries are not supported by the `{}` dialect",
-            self.name()
-        )))
     }
 }
 
@@ -41,6 +25,9 @@ pub struct SqliteDialect;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PostgresDialect;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MysqlDialect;
 
 fn quote_identifier(identifier: &str) -> Result<String> {
     if identifier.is_empty()
@@ -64,6 +51,18 @@ impl Dialect for SqliteDialect {
 
     fn placeholder(&self, _: usize) -> String {
         "?".to_owned()
+    }
+
+    fn column_type_for_field(&self, field: &FieldInfo) -> Result<String> {
+        if field.field_type == FieldType::String {
+            if field.text {
+                return Ok("TEXT".to_owned());
+            }
+            if let Some(length) = field.varchar_length {
+                return Ok(format!("VARCHAR({length})"));
+            }
+        }
+        Ok(self.column_type(field.field_type).to_owned())
     }
 
     fn column_type(&self, field_type: FieldType) -> &'static str {
@@ -97,6 +96,10 @@ impl Dialect for SqliteDialect {
         if value { "1" } else { "0" }
     }
 
+    fn uuid_default(&self) -> &'static str {
+        "(lower(hex(randomblob(16))))"
+    }
+
     fn current_value(&self, field_type: FieldType) -> &'static str {
         match field_type {
             FieldType::Bool => "1",
@@ -122,17 +125,6 @@ impl Dialect for SqliteDialect {
             | FieldType::PostgresArray
             | FieldType::PostgresRange => "CURRENT_TIMESTAMP",
         }
-    }
-
-    fn render_json_lookup(
-        &self,
-        column: &str,
-        path: &[&str],
-        operator: JsonOperator,
-        value: &Value,
-        binds: &mut Vec<Value>,
-    ) -> Result<String> {
-        crate::query::render_sqlite_json_lookup(self, column, path, operator, value, binds)
     }
 }
 
@@ -175,6 +167,14 @@ impl Dialect for PostgresDialect {
     }
 
     fn column_type_for_field(&self, field: &FieldInfo) -> Result<String> {
+        if field.field_type == FieldType::String {
+            if field.text {
+                return Ok("TEXT".to_owned());
+            }
+            if let Some(length) = field.varchar_length {
+                return Ok(format!("VARCHAR({length})"));
+            }
+        }
         match field.postgres_type {
             Some(postgres_type) if valid_postgres_type(postgres_type) => {
                 Ok(postgres_type.to_owned())
@@ -183,30 +183,6 @@ impl Dialect for PostgresDialect {
                 "invalid PostgreSQL model field type".to_owned(),
             )),
             None => Ok(self.column_type(field.field_type).to_owned()),
-        }
-    }
-
-    fn placeholder_for_value(&self, index: usize, value: &Value) -> Result<String> {
-        #[cfg(feature = "postgres")]
-        let placeholder = self.placeholder(index);
-        match value {
-            #[cfg(feature = "postgres")]
-            Value::PostgresArray { element_type, .. } if valid_postgres_type(element_type) => {
-                Ok(format!("{placeholder}::{element_type}[]"))
-            }
-            #[cfg(feature = "postgres")]
-            Value::PostgresArray { .. } => Err(Error::Query(
-                "invalid PostgreSQL array element type".to_owned(),
-            )),
-            #[cfg(feature = "postgres")]
-            Value::PostgresRange { range_type, .. } if valid_postgres_type(range_type) => {
-                Ok(format!("{placeholder}::{range_type}"))
-            }
-            #[cfg(feature = "postgres")]
-            Value::PostgresRange { .. } => {
-                Err(Error::Query("invalid PostgreSQL range type".to_owned()))
-            }
-            _ => Ok(self.placeholder_for(index, value.field_type())),
         }
     }
 
@@ -230,6 +206,10 @@ impl Dialect for PostgresDialect {
 
     fn boolean_default(&self, value: bool) -> &'static str {
         if value { "TRUE" } else { "FALSE" }
+    }
+
+    fn uuid_default(&self) -> &'static str {
+        "gen_random_uuid()"
     }
 
     fn current_value(&self, field_type: FieldType) -> &'static str {
@@ -260,22 +240,125 @@ impl Dialect for PostgresDialect {
             | FieldType::PostgresRange => "CURRENT_TIMESTAMP::TEXT",
         }
     }
+}
 
-    fn render_json_lookup(
-        &self,
-        column: &str,
-        path: &[&str],
-        operator: JsonOperator,
-        value: &Value,
-        binds: &mut Vec<Value>,
-    ) -> Result<String> {
-        crate::query::render_postgres_json_lookup(self, column, path, operator, value, binds)
+impl Dialect for MysqlDialect {
+    fn name(&self) -> &'static str {
+        "mysql"
+    }
+
+    fn quote_identifier(&self, identifier: &str) -> Result<String> {
+        if identifier.is_empty()
+            || !identifier
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(Error::InvalidIdentifier(identifier.to_owned()));
+        }
+        Ok(format!("`{identifier}`"))
+    }
+
+    fn placeholder(&self, _: usize) -> String {
+        "?".to_owned()
+    }
+
+    fn column_type_for_field(&self, field: &FieldInfo) -> Result<String> {
+        if field.field_type == FieldType::String {
+            if field.text {
+                return Ok("TEXT".to_owned());
+            }
+            if let Some(length) = field.varchar_length {
+                return Ok(format!("VARCHAR({length})"));
+            }
+            return Ok("VARCHAR(255)".to_owned());
+        }
+        Ok(self.column_type(field.field_type).to_owned())
+    }
+
+    fn column_type(&self, field_type: FieldType) -> &'static str {
+        match field_type {
+            FieldType::Bool => "TINYINT(1)",
+            FieldType::I16 => "SMALLINT",
+            FieldType::I32 => "INT",
+            FieldType::I64 => "BIGINT",
+            FieldType::F32 => "FLOAT",
+            FieldType::F64 => "DOUBLE",
+            FieldType::String => "TEXT",
+            FieldType::Json => "JSON",
+            FieldType::Bytes => "BLOB",
+            FieldType::Uuid => "BINARY(16)",
+            FieldType::Date => "DATE",
+            FieldType::Time => "TIME",
+            FieldType::Timestamp => "DATETIME",
+            FieldType::TimestampTz => "TIMESTAMP",
+            FieldType::Numeric | FieldType::BigNumeric => "DECIMAL(65,30)",
+            FieldType::IpAddr
+            | FieldType::IpNetwork
+            | FieldType::IpNet
+            | FieldType::MacAddress
+            | FieldType::BitVec
+            | FieldType::PostgresArray
+            | FieldType::PostgresRange => "TEXT",
+        }
+    }
+
+    fn auto_increment_primary_key(&self) -> &'static str {
+        "BIGINT AUTO_INCREMENT PRIMARY KEY"
+    }
+
+    fn boolean_default(&self, value: bool) -> &'static str {
+        if value { "1" } else { "0" }
+    }
+
+    fn uuid_default(&self) -> &'static str {
+        "(UUID_TO_BIN(UUID()))"
+    }
+
+    fn current_value(&self, field_type: FieldType) -> &'static str {
+        match field_type {
+            FieldType::Bool => "1",
+            FieldType::I16 | FieldType::I32 | FieldType::I64 => "UNIX_TIMESTAMP()",
+            FieldType::F32 | FieldType::F64 => "UNIX_TIMESTAMP(NOW())",
+            FieldType::String
+            | FieldType::Uuid
+            | FieldType::Date
+            | FieldType::Time
+            | FieldType::Timestamp
+            | FieldType::TimestampTz
+            | FieldType::Bytes
+            | FieldType::Numeric
+            | FieldType::BigNumeric
+            | FieldType::IpAddr
+            | FieldType::IpNetwork
+            | FieldType::IpNet
+            | FieldType::MacAddress
+            | FieldType::BitVec
+            | FieldType::PostgresArray
+            | FieldType::PostgresRange => "CURRENT_TIMESTAMP",
+            FieldType::Json => "CAST(CURRENT_TIMESTAMP AS JSON)",
+        }
     }
 }
 
 fn valid_postgres_type(type_name: &str) -> bool {
     let array_element = type_name.strip_suffix("[]");
     let type_name = array_element.unwrap_or(type_name).to_ascii_uppercase();
+    if let Some((base, parameters)) = type_name.split_once('(') {
+        let Some(parameters) = parameters.strip_suffix(')') else {
+            return false;
+        };
+        let valid_base = matches!(base, "CHAR" | "VARCHAR" | "NUMERIC");
+        let valid_parameters = !parameters.is_empty()
+            && parameters
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b',')
+            && !parameters.starts_with(',')
+            && !parameters.ends_with(',')
+            && parameters.bytes().filter(|byte| *byte == b',').count()
+                <= if base == "NUMERIC" { 1 } else { 0 }
+            && !parameters.contains(",,");
+        return valid_base && valid_parameters;
+    }
     matches!(
         type_name.as_str(),
         "BOOL"

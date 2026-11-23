@@ -1,0 +1,5 @@
+error: `ignore` cannot be combined with other ORM field attributes
+ --> tests/ui/ignored_field_rejects_mapping_attributes.rs:6:15
+  |
+6 |     local_id: i64,
+  |               ^^^

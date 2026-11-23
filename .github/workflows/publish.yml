@@ -74,7 +74,7 @@ jobs:
         id: publish_derive
         shell: bash
         run: |
-          if curl --fail --silent "https://crates.io/api/v1/crates/afastorm-derive/$DERIVE_VERSION" >/dev/null; then
+          if curl --fail --silent "https://index.crates.io/af/as/afastorm-derive" | grep -F "\"vers\":\"$DERIVE_VERSION\"" >/dev/null; then
             echo "afastorm-derive $DERIVE_VERSION is already published"
             echo "already_indexed=true" >> "$GITHUB_OUTPUT"
           else
@@ -98,10 +98,10 @@ jobs:
         shell: bash
         run: |
           for attempt in {1..60}; do
-            if curl --fail --silent --show-error "https://crates.io/api/v1/crates/afastorm-derive/$DERIVE_VERSION" >/dev/null; then
+            if curl --fail --silent "https://index.crates.io/af/as/afastorm-derive" | grep -F "\"vers\":\"$DERIVE_VERSION\"" >/dev/null; then
               exit 0
             fi
-            echo "Waiting for afastorm-derive to become available ($attempt/30)"
+            echo "Waiting for afastorm-derive to become available ($attempt/60)"
             sleep 10
           done
           echo "::error::afastorm-derive did not become available on crates.io."
@@ -111,7 +111,7 @@ jobs:
         shell: bash
         run: |
           PACKAGE_VERSION=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
-          if curl --fail --silent "https://crates.io/api/v1/crates/afastorm/$PACKAGE_VERSION" >/dev/null; then
+          if curl --fail --silent "https://index.crates.io/af/as/afastorm" | grep -F "\"vers\":\"$PACKAGE_VERSION\"" >/dev/null; then
             echo "afastorm $PACKAGE_VERSION is already published"
           else
             if publish_output=$(cargo publish --package afastorm 2>&1); then

@@ -67,40 +67,26 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let database_url = database_url
                 .as_deref()
                 .ok_or("--database-url or DATABASE_URL is required")?;
-            let orm = Orm::connect(database_url).await?;
-            for (version, name) in migration::apply_migrations(&orm, &directory).await? {
-                println!("applied {version} {name}");
-            }
+            migrate(database_url, &directory).await?;
         }
         Some("status") => {
             let database_url = database_url
                 .as_deref()
                 .ok_or("--database-url or DATABASE_URL is required")?;
-            let orm = Orm::connect(database_url).await?;
-            for migration in orm.migration_status().await? {
-                println!(
-                    "{} {} {}",
-                    migration.version, migration.applied_at, migration.name
-                );
-            }
+            status(database_url).await?;
         }
         Some("rollback") => {
             let version = positional.first().ok_or("rollback requires a version")?;
             let database_url = database_url
                 .as_deref()
                 .ok_or("--database-url or DATABASE_URL is required")?;
-            let orm = Orm::connect(database_url).await?;
             let migration = read_migrations(&directory)?
                 .into_iter()
                 .find(|migration| migration.version == *version)
                 .ok_or("migration version not found")?;
             let source = fs::read_to_string(&migration.down_path)?;
             let statements = migration::split_sql(&source);
-            if orm.rollback(version, &statements).await? {
-                println!("rolled back {} {}", migration.version, migration.name);
-            } else {
-                println!("migration {version} is not applied");
-            }
+            rollback(database_url, version, &migration.name, &statements).await?;
         }
         _ => {
             print_help();
@@ -111,9 +97,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn read_migrations(directory: &Path) -> Result<Vec<MigrationFile>, Box<dyn Error>> {
-    let mut files = fs::read_dir(directory)?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut files = Vec::new();
+    collect_migration_files(directory, &mut files)?;
     files.sort();
     let mut migrations = Vec::new();
     let mut versions = std::collections::HashSet::new();
@@ -146,6 +131,23 @@ fn read_migrations(directory: &Path) -> Result<Vec<MigrationFile>, Box<dyn Error
     Ok(migrations)
 }
 
+fn collect_migration_files(
+    directory: &Path,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), Box<dyn Error>> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_migration_files(&path, files)?;
+        } else if file_type.is_file() {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn create_migration_files(directory: &Path, name: &str) -> Result<(), Box<dyn Error>> {
     let normalized = normalize_name(name)?;
     let version = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -171,10 +173,158 @@ fn create_schema_migration(
     current_schema_path: &Path,
 ) -> Result<(), Box<dyn Error>> {
     let current: SchemaSnapshot = serde_json::from_slice(&fs::read(current_schema_path)?)?;
-    if !migration::create_schema_migration(directory, name, &current)? {
-        println!("no schema changes found");
+    match current.driver.as_str() {
+        #[cfg(feature = "sqlite")]
+        "sqlite" => {
+            if !migration::create_schema_migration::<sqlx::Sqlite>(directory, name, &current)? {
+                println!("no schema changes found");
+            }
+        }
+        #[cfg(feature = "postgres")]
+        "postgres" => {
+            if !migration::create_schema_migration::<sqlx::Postgres>(directory, name, &current)? {
+                println!("no schema changes found");
+            }
+        }
+        #[cfg(feature = "mysql")]
+        "mysql" => {
+            if !migration::create_schema_migration::<sqlx::MySql>(directory, name, &current)? {
+                println!("no schema changes found");
+            }
+        }
+        driver => return Err(format!("unsupported or disabled schema driver `{driver}`").into()),
     }
     Ok(())
+}
+
+async fn migrate(database_url: &str, directory: &Path) -> Result<(), Box<dyn Error>> {
+    if database_url.starts_with("sqlite://") {
+        #[cfg(feature = "sqlite")]
+        {
+            let orm = Orm::<sqlx::Sqlite>::connect(database_url).await?;
+            for (version, name) in migration::apply_migrations(&orm, directory).await? {
+                println!("applied {version} {name}");
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "sqlite"))]
+        return Err("SQLite support is not enabled in this afastorm binary".into());
+    }
+    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+        #[cfg(feature = "postgres")]
+        {
+            let orm = Orm::<sqlx::Postgres>::connect(database_url).await?;
+            for (version, name) in migration::apply_migrations(&orm, directory).await? {
+                println!("applied {version} {name}");
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "postgres"))]
+        return Err("PostgreSQL support is not enabled in this afastorm binary".into());
+    }
+    if database_url.starts_with("mysql://") {
+        #[cfg(feature = "mysql")]
+        {
+            let orm = Orm::<sqlx::MySql>::connect(database_url).await?;
+            for (version, name) in migration::apply_migrations(&orm, directory).await? {
+                println!("applied {version} {name}");
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "mysql"))]
+        return Err("MySQL support is not enabled in this afastorm binary".into());
+    }
+    Err("unsupported database URL; use sqlite://, postgres://, postgresql://, or mysql://".into())
+}
+
+async fn status(database_url: &str) -> Result<(), Box<dyn Error>> {
+    if database_url.starts_with("sqlite://") {
+        #[cfg(feature = "sqlite")]
+        {
+            let orm = Orm::<sqlx::Sqlite>::connect(database_url).await?;
+            print_status(orm.migration_status().await?);
+            return Ok(());
+        }
+        #[cfg(not(feature = "sqlite"))]
+        return Err("SQLite support is not enabled in this afastorm binary".into());
+    }
+    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+        #[cfg(feature = "postgres")]
+        {
+            let orm = Orm::<sqlx::Postgres>::connect(database_url).await?;
+            print_status(orm.migration_status().await?);
+            return Ok(());
+        }
+        #[cfg(not(feature = "postgres"))]
+        return Err("PostgreSQL support is not enabled in this afastorm binary".into());
+    }
+    if database_url.starts_with("mysql://") {
+        #[cfg(feature = "mysql")]
+        {
+            let orm = Orm::<sqlx::MySql>::connect(database_url).await?;
+            print_status(orm.migration_status().await?);
+            return Ok(());
+        }
+        #[cfg(not(feature = "mysql"))]
+        return Err("MySQL support is not enabled in this afastorm binary".into());
+    }
+    Err("unsupported database URL; use sqlite://, postgres://, postgresql://, or mysql://".into())
+}
+
+fn print_status(migrations: Vec<afastorm::AppliedMigration>) {
+    for migration in migrations {
+        println!(
+            "{} {} {}",
+            migration.version, migration.applied_at, migration.name
+        );
+    }
+}
+
+async fn rollback(
+    database_url: &str,
+    version: &str,
+    name: &str,
+    statements: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    if database_url.starts_with("sqlite://") {
+        #[cfg(feature = "sqlite")]
+        {
+            let orm = Orm::<sqlx::Sqlite>::connect(database_url).await?;
+            print_rollback(orm.rollback(version, statements).await?, version, name);
+            return Ok(());
+        }
+        #[cfg(not(feature = "sqlite"))]
+        return Err("SQLite support is not enabled in this afastorm binary".into());
+    }
+    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+        #[cfg(feature = "postgres")]
+        {
+            let orm = Orm::<sqlx::Postgres>::connect(database_url).await?;
+            print_rollback(orm.rollback(version, statements).await?, version, name);
+            return Ok(());
+        }
+        #[cfg(not(feature = "postgres"))]
+        return Err("PostgreSQL support is not enabled in this afastorm binary".into());
+    }
+    if database_url.starts_with("mysql://") {
+        #[cfg(feature = "mysql")]
+        {
+            let orm = Orm::<sqlx::MySql>::connect(database_url).await?;
+            print_rollback(orm.rollback(version, statements).await?, version, name);
+            return Ok(());
+        }
+        #[cfg(not(feature = "mysql"))]
+        return Err("MySQL support is not enabled in this afastorm binary".into());
+    }
+    Err("unsupported database URL; use sqlite://, postgres://, postgresql://, or mysql://".into())
+}
+
+fn print_rollback(rolled_back: bool, version: &str, name: &str) {
+    if rolled_back {
+        println!("rolled back {version} {name}");
+    } else {
+        println!("migration {version} is not applied");
+    }
 }
 
 fn normalize_name(name: &str) -> Result<String, Box<dyn Error>> {
@@ -201,6 +351,7 @@ fn print_help() {
         "afastorm [--database-url URL] [--dir migrations] <command>\n\
          \n\
          Set DATABASE_URL instead of passing --database-url.\n\
+         Database URL schemes: sqlite://, postgres://, postgresql://, mysql://.\n\
          Commands:\n\
            makemigrations <name>  Create up/down SQL migration files\n\
            migrate                Apply unapplied migrations\n\

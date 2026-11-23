@@ -1,11 +1,10 @@
 #![cfg(all(feature = "postgres", feature = "derive"))]
 
-use afastorm::{Error, Field, Migration, Model, ModelRegistry, Orm};
-#[cfg(feature = "postgres")]
-use afastorm::{PgArray, PgRange};
+use afastorm::{BindValue, Error, Field, Migration, Model, ModelRegistry, Orm};
 #[cfg(feature = "migrate")]
-use afastorm::{SchemaField, SchemaModel, SchemaSnapshot, Statement, Value, migration};
+use afastorm::{SchemaField, SchemaModel, SchemaSnapshot, Statement, migration};
 use sqlx::FromRow;
+use sqlx::postgres::types::PgRange;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static POSTGRES_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -58,17 +57,94 @@ struct JsonDocument {
 struct ArrayRangeDocument {
     #[orm(primary_key, auto_increment)]
     id: Option<i64>,
-    values: PgArray<i32>,
-    nullable_values: PgArray<Option<i32>>,
-    intervals: PgArray<sqlx::postgres::types::PgInterval>,
+    values: Vec<i32>,
+    nullable_values: Vec<Option<i32>>,
+    intervals: Vec<sqlx::postgres::types::PgInterval>,
     range: PgRange<i32>,
-    optional_values: Option<PgArray<String>>,
+    optional_values: Option<Vec<String>>,
     optional_range: Option<PgRange<i32>>,
 }
 
-async fn connect_test_database() -> Result<Orm, Box<dyn std::error::Error>> {
+#[derive(Debug, Model)]
+#[orm(table = "afastorm_typed_query_models")]
+struct TypedQueryModel {
+    #[orm(primary_key)]
+    id: i64,
+    #[orm(column = "display_name")]
+    name: String,
+    optional_name: Option<String>,
+    rank: i32,
+    active: bool,
+}
+
+#[derive(Debug, Model)]
+#[orm(table = "afastorm_postgres_schema_defaults")]
+struct SchemaDefaults {
+    #[orm(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[orm(default_string = "member")]
+    role: String,
+    username: String,
+    #[orm(column = "username_lower", generated_lowercase_of = "username")]
+    username_lower: String,
+}
+
+async fn connect_test_database() -> Result<Orm<sqlx::Postgres>, Box<dyn std::error::Error>> {
     let url = std::env::var("AFASTORM_TEST_DATABASE_URL")?;
-    Ok(Orm::connect(url).await?)
+    Ok(Orm::<sqlx::Postgres>::connect(url).await?)
+}
+
+#[tokio::test]
+#[ignore = "requires AFASTORM_TEST_DATABASE_URL pointing to a dedicated PostgreSQL test database"]
+async fn postgres_schema_defaults_and_generated_columns_are_applied()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = POSTGRES_TEST_LOCK.lock().await;
+    let orm = connect_test_database()
+        .await?
+        .with_models(ModelRegistry::new().register::<SchemaDefaults>());
+    let repo = orm.repo::<SchemaDefaults>()?;
+    repo.create_table().await?;
+    orm.query("TRUNCATE TABLE afastorm_postgres_schema_defaults RESTART IDENTITY")
+        .execute()
+        .await?;
+
+    let insert = orm
+        .insert_into(SchemaDefaults::INFO.table_name)
+        .value("username", "Ahrie".to_owned())
+        .build()?;
+    orm.execute(&insert).await?;
+
+    let row: (String, String) = orm
+        .query_as("SELECT role, username_lower FROM afastorm_postgres_schema_defaults")
+        .fetch_one()
+        .await?;
+    assert_eq!(row, ("member".to_owned(), "ahrie".to_owned()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_generated_fields_build_typed_conditions_and_ordering() -> Result<(), Error> {
+    let orm = Orm::<sqlx::Postgres>::connect_lazy("postgres://localhost/afastorm")?
+        .with_models(ModelRegistry::new().register::<TypedQueryModel>());
+    let condition = TypedQueryModel::name
+        .gte(String::from("Ada"))
+        .and(TypedQueryModel::optional_name.is_null())
+        .and(TypedQueryModel::rank.gt(2_i32))
+        .and(TypedQueryModel::active.is_true());
+    let statement = orm
+        .repo::<TypedQueryModel>()?
+        .query()
+        .filter(condition)
+        .order_by(TypedQueryModel::name.asc())
+        .order_by(TypedQueryModel::rank.desc())
+        .build()?;
+
+    assert_eq!(
+        statement.sql,
+        "SELECT \"id\", \"display_name\", \"optional_name\", \"rank\", \"active\" FROM \"afastorm_typed_query_models\" WHERE (((\"display_name\" >= $1 AND \"optional_name\" IS NULL) AND \"rank\" > $2) AND \"active\" = $3) ORDER BY \"display_name\" ASC, \"rank\" DESC"
+    );
+    assert_eq!(statement.binds.len(), 3);
+    Ok(())
 }
 
 #[tokio::test]
@@ -78,7 +154,6 @@ async fn postgres_crud_soft_delete_and_version_lock() -> Result<(), Box<dyn std:
     let orm = connect_test_database()
         .await?
         .with_models(ModelRegistry::new().register::<User>());
-    assert_eq!(orm.driver(), afastorm::OrmDriver::Postgres);
     let schema = orm.schema_snapshot()?;
     assert_eq!(schema.driver, "postgres");
     assert!(
@@ -131,7 +206,7 @@ async fn postgres_crud_soft_delete_and_version_lock() -> Result<(), Box<dyn std:
         .await;
     assert!(rollback_result.is_err());
     assert!(
-        repo.first_where(Field::new("name").eq(rollback_name.as_str()))
+        repo.first_where(Field::new("name").eq(rollback_name.clone()))
             .await?
             .is_none()
     );
@@ -185,6 +260,42 @@ async fn postgres_crud_soft_delete_and_version_lock() -> Result<(), Box<dyn std:
 
 #[tokio::test]
 #[ignore = "requires AFASTORM_TEST_DATABASE_URL pointing to a dedicated PostgreSQL test database"]
+async fn postgres_transaction_commits_rolls_back_and_executes_scripts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = POSTGRES_TEST_LOCK.lock().await;
+    let orm = connect_test_database().await?;
+    let suffix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let table = format!("afastorm_pg_transaction_probe_{suffix}");
+    orm.query(&format!("CREATE TABLE \"{table}\" (id BIGINT PRIMARY KEY)"))
+        .execute()
+        .await?;
+
+    let script = format!(
+        "INSERT INTO \"{table}\" (id) VALUES (1); INSERT INTO \"{table}\" (id) VALUES (2);"
+    );
+    let mut transaction = orm.begin().await?;
+    assert_eq!(transaction.execute_script(&script).await?, 2);
+    transaction.commit().await?;
+
+    let mut transaction = orm.begin().await?;
+    transaction
+        .execute_script(&format!("INSERT INTO \"{table}\" (id) VALUES (3);"))
+        .await?;
+    transaction.rollback().await?;
+
+    let count: (i64,) = orm
+        .query_as(&format!("SELECT COUNT(*) FROM \"{table}\""))
+        .fetch_one()
+        .await?;
+    assert_eq!(count.0, 2);
+    orm.query(&format!("DROP TABLE \"{table}\""))
+        .execute()
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires AFASTORM_TEST_DATABASE_URL pointing to a dedicated PostgreSQL test database"]
 async fn postgres_jsonb_values_round_trip_and_filter() -> Result<(), Box<dyn std::error::Error>> {
     use JsonDocumentFindBy as _;
     use JsonDocumentFindJson as _;
@@ -210,10 +321,31 @@ async fn postgres_jsonb_values_round_trip_and_filter() -> Result<(), Box<dyn std
     );
     let repo = orm.repo::<JsonDocument>()?;
     assert_eq!(
-        repo.query().select("payload").build()?.sql,
-        "SELECT \"payload\"::text AS \"payload\" FROM \"afastorm_postgres_json_documents\""
+        repo.query()
+            .select(afastorm::Field::new("payload"))
+            .build()?
+            .sql,
+        "SELECT \"payload\" FROM \"afastorm_postgres_json_documents\""
     );
+    orm.query("DROP TABLE IF EXISTS afastorm_postgres_json_documents")
+        .execute()
+        .await?;
     repo.create_table().await?;
+    let json_columns: Vec<(String,)> = orm
+        .query_as(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_schema = current_schema() \
+               AND table_name = 'afastorm_postgres_json_documents' \
+               AND column_name IN ('payload', 'optional_payload') \
+               AND data_type = 'jsonb' \
+             ORDER BY column_name",
+        )
+        .fetch_all()
+        .await?;
+    assert_eq!(
+        json_columns,
+        vec![("optional_payload".to_owned(),), ("payload".to_owned(),)]
+    );
     orm.query("TRUNCATE TABLE afastorm_postgres_json_documents RESTART IDENTITY")
         .execute()
         .await?;
@@ -434,20 +566,20 @@ async fn postgres_jsonb_values_round_trip_and_filter() -> Result<(), Box<dyn std
 async fn postgres_arrays_and_ranges_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let _guard = POSTGRES_TEST_LOCK.lock().await;
     let orm = connect_test_database().await?;
-    let direct_array = PgArray::new(vec![2_i32, 4, 6]);
-    let decoded_array: PgArray<i32> = orm
+    let direct_array = vec![2_i32, 4, 6];
+    let decoded_array: (Vec<i32>,) = orm
         .query_as("SELECT ?")
         .bind(direct_array.clone())
         .fetch_one()
         .await?;
-    assert_eq!(decoded_array, direct_array);
+    assert_eq!(decoded_array.0, direct_array);
     let direct_range = PgRange::from(2_i32..8);
-    let decoded_range: PgRange<i32> = orm
+    let decoded_range: (PgRange<i32>,) = orm
         .query_as("SELECT ?")
-        .bind(direct_range.clone())
+        .bind(direct_range)
         .fetch_one()
         .await?;
-    assert_eq!(decoded_range, direct_range);
+    assert_eq!(decoded_range.0, direct_range);
 
     let orm = orm.with_models(ModelRegistry::new().register::<ArrayRangeDocument>());
     let repo = orm.repo::<ArrayRangeDocument>()?;
@@ -455,13 +587,13 @@ async fn postgres_arrays_and_ranges_round_trip() -> Result<(), Box<dyn std::erro
 
     let mut document = ArrayRangeDocument {
         id: None,
-        values: PgArray::new(vec![3, 5, 8]),
-        nullable_values: PgArray::new(vec![Some(2), None, Some(4)]),
-        intervals: PgArray::new(vec![sqlx::postgres::types::PgInterval {
+        values: vec![3, 5, 8],
+        nullable_values: vec![Some(2), None, Some(4)],
+        intervals: vec![sqlx::postgres::types::PgInterval {
             months: 1,
             days: 2,
             microseconds: 3_000_000,
-        }]),
+        }],
         range: PgRange::from(10..20),
         optional_values: None,
         optional_range: None,
@@ -474,16 +606,13 @@ async fn postgres_arrays_and_ranges_round_trip() -> Result<(), Box<dyn std::erro
     assert_eq!(loaded.values, document.values);
     assert_eq!(loaded.nullable_values, document.nullable_values);
     assert_eq!(loaded.intervals, document.intervals);
-    assert_eq!(loaded.range.0.start, std::ops::Bound::Included(10));
-    assert_eq!(loaded.range.0.end, std::ops::Bound::Excluded(20));
+    assert_eq!(loaded.range.start, std::ops::Bound::Included(10));
+    assert_eq!(loaded.range.end, std::ops::Bound::Excluded(20));
     assert_eq!(loaded.optional_values, None);
     assert_eq!(loaded.optional_range, None);
 
     let mut updated = loaded;
-    updated.optional_values = Some(PgArray::new(vec![
-        "Ada".to_owned(),
-        "quote: \" and slash: \\".to_owned(),
-    ]));
+    updated.optional_values = Some(vec!["Ada".to_owned(), "quote: \" and slash: \\".to_owned()]);
     updated.optional_range = Some(PgRange::from(3_i32..9));
     repo.update(&mut updated, None).await?;
     let loaded = repo
@@ -523,6 +652,7 @@ async fn postgres_generated_migrations_change_columns_transactionally()
                 create_sql: format!("CREATE TABLE IF NOT EXISTS \"{table}\" ({columns})"),
                 fields,
             }],
+            indexes: Vec::new(),
         }
     };
     let field = |name: &str, definition: &str, nullable: bool| SchemaField {
@@ -536,7 +666,7 @@ async fn postgres_generated_migrations_change_columns_transactionally()
         field("code", "\"code\" TEXT", true),
         field("discarded", "\"discarded\" TEXT", true),
     ]);
-    assert!(migration::create_schema_migration(
+    assert!(migration::create_schema_migration::<sqlx::Postgres>(
         &migrations_dir,
         "initial",
         &initial
@@ -547,13 +677,13 @@ async fn postgres_generated_migrations_change_columns_transactionally()
             .len(),
         1
     );
-    let insert = Statement::from_sql(
+    let insert = Statement::<sqlx::Postgres>::from_sql(
         orm.dialect(),
         &format!("INSERT INTO \"{table}\" (id, code, discarded) VALUES (?, ?, ?)"),
         vec![
-            Value::I64(1),
-            Value::String("42".to_owned()),
-            Value::String("discard this column".to_owned()),
+            BindValue::new(1_i64),
+            BindValue::new("42".to_owned()),
+            BindValue::new("discard this column".to_owned()),
         ],
     )?;
     orm.execute(&insert).await?;
@@ -563,7 +693,7 @@ async fn postgres_generated_migrations_change_columns_transactionally()
         field("code", "\"code\" BIGINT", true),
         field("added", "\"added\" TEXT", true),
     ]);
-    assert!(migration::create_schema_migration(
+    assert!(migration::create_schema_migration::<sqlx::Postgres>(
         &migrations_dir,
         "change_columns",
         &updated
@@ -595,10 +725,10 @@ async fn postgres_generated_migrations_change_columns_transactionally()
             .len(),
         1
     );
-    let select_converted = Statement::from_sql(
+    let select_converted = Statement::<sqlx::Postgres>::from_sql(
         orm.dialect(),
         &format!("SELECT code FROM \"{table}\" WHERE id = ?"),
-        vec![Value::I64(1)],
+        vec![BindValue::new(1_i64)],
     )?;
     let converted: (i64,) = orm.fetch_one(&select_converted).await?;
     assert_eq!(converted.0, 42);
@@ -630,10 +760,10 @@ async fn postgres_generated_migrations_change_columns_transactionally()
     );
     let down_statements = down.iter().map(String::as_str).collect::<Vec<_>>();
     assert!(orm.rollback(version, &down_statements).await?);
-    let select_rolled_back = Statement::from_sql(
+    let select_rolled_back = Statement::<sqlx::Postgres>::from_sql(
         orm.dialect(),
         &format!("SELECT code, discarded FROM \"{table}\" WHERE id = ?"),
-        vec![Value::I64(1)],
+        vec![BindValue::new(1_i64)],
     )?;
     let rolled_back: (String, Option<String>) = orm.fetch_one(&select_rolled_back).await?;
     assert_eq!(rolled_back, ("42".to_owned(), None));
@@ -650,7 +780,7 @@ async fn postgres_generated_migrations_change_columns_transactionally()
     );
     let absent: (bool,) = orm
         .query_as("SELECT to_regclass(?) IS NULL")
-        .bind(failed_table.as_str())
+        .bind(failed_table.clone())
         .fetch_one()
         .await?;
     assert!(absent.0, "DDL should roll back with the failed migration");

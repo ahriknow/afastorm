@@ -1,6 +1,6 @@
 use std::any::TypeId;
 
-use crate::{Error, Model, ModelInfo, Result};
+use crate::{Error, IndexDefinition, ModelInfo, ModelMetadata, Result};
 
 #[derive(Clone, Copy, Debug)]
 pub struct RegisteredModel {
@@ -11,6 +11,7 @@ pub struct RegisteredModel {
 #[derive(Clone, Debug, Default)]
 pub struct ModelRegistry {
     models: Vec<RegisteredModel>,
+    indexes: Vec<IndexDefinition>,
 }
 
 impl ModelRegistry {
@@ -18,7 +19,7 @@ impl ModelRegistry {
         Self::default()
     }
 
-    pub fn register<M: Model>(mut self) -> Self {
+    pub fn register<M: ModelMetadata>(mut self) -> Self {
         if !self
             .models
             .iter()
@@ -36,13 +37,36 @@ impl ModelRegistry {
         &self.models
     }
 
-    pub fn contains<M: Model>(&self) -> bool {
+    pub fn merge(mut self, other: Self) -> Self {
+        for model in other.models {
+            if !self
+                .models
+                .iter()
+                .any(|registered| registered.type_id == model.type_id)
+            {
+                self.models.push(model);
+            }
+        }
+        self.indexes.extend(other.indexes);
+        self
+    }
+
+    pub fn index(mut self, index: IndexDefinition) -> Self {
+        self.indexes.push(index);
+        self
+    }
+
+    pub fn indexes(&self) -> &[IndexDefinition] {
+        &self.indexes
+    }
+
+    pub fn contains<M: ModelMetadata>(&self) -> bool {
         self.models
             .iter()
             .any(|model| model.type_id == TypeId::of::<M>())
     }
 
-    pub(crate) fn require<M: Model>(&self) -> Result<()> {
+    pub(crate) fn require<M: ModelMetadata>(&self) -> Result<()> {
         if self.contains::<M>() {
             Ok(())
         } else {

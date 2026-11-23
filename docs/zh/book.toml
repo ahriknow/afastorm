@@ -3,7 +3,7 @@ title = "afastorm 文档"
 authors = ["ahriknow"]
 language = "zh"
 src = "src"
-description = "基于 SQLx 的 Rust ORM，支持 SQLite 和 PostgreSQL。"
+description = "基于 SQLx 的 Rust ORM，支持 SQLite、PostgreSQL 和 MySQL。"
 
 [rust]
 edition = "2024"

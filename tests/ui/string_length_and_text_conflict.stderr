@@ -1,0 +1,5 @@
+error: `length` cannot be combined with `text`
+ --> tests/ui/string_length_and_text_conflict.rs:6:11
+  |
+6 |     body: String,
+  |           ^^^^^^

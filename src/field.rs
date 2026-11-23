@@ -1,414 +1,100 @@
+use std::marker::PhantomData;
+
+use sqlx::{Arguments, Encode, Type, TypeInfo};
+
 use crate::{Error, Result};
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Value {
-    Bool(bool),
-    I16(i16),
-    I32(i32),
-    I64(i64),
-    F32(f32),
-    F64(f64),
-    String(String),
-    Bytes(Vec<u8>),
-    Json(serde_json::Value),
-    #[cfg(feature = "uuid")]
-    Uuid(uuid::Uuid),
-    #[cfg(feature = "chrono")]
-    ChronoDate(chrono::NaiveDate),
-    #[cfg(feature = "chrono")]
-    ChronoTime(chrono::NaiveTime),
-    #[cfg(feature = "chrono")]
-    ChronoDateTime(chrono::NaiveDateTime),
-    #[cfg(feature = "chrono")]
-    ChronoDateTimeUtc(chrono::DateTime<chrono::Utc>),
-    #[cfg(feature = "chrono")]
-    ChronoDateTimeFixed(chrono::DateTime<chrono::FixedOffset>),
-    #[cfg(feature = "time")]
-    TimeDate(time::Date),
-    #[cfg(feature = "time")]
-    TimeTime(time::Time),
-    #[cfg(feature = "time")]
-    TimePrimitiveDateTime(time::PrimitiveDateTime),
-    #[cfg(feature = "time")]
-    TimeOffsetDateTime(time::OffsetDateTime),
-    #[cfg(feature = "rust_decimal")]
-    Decimal(rust_decimal::Decimal),
-    #[cfg(feature = "bigdecimal")]
-    BigDecimal(bigdecimal::BigDecimal),
-    #[cfg(any(feature = "ipnetwork", feature = "ipnet"))]
-    IpAddr(std::net::IpAddr),
-    #[cfg(feature = "ipnetwork")]
-    IpNetwork(ipnetwork::IpNetwork),
-    #[cfg(feature = "ipnet")]
-    IpNet(ipnet::IpNet),
-    #[cfg(feature = "mac_address")]
-    MacAddress(mac_address::MacAddress),
-    #[cfg(feature = "bit-vec")]
-    BitVec(bit_vec::BitVec),
-    #[cfg(feature = "postgres")]
-    PostgresArray {
-        element_type: String,
-        text: String,
-        is_null: bool,
-    },
-    #[cfg(feature = "postgres")]
-    PostgresRange {
-        range_type: String,
-        text: String,
-        is_null: bool,
-    },
-    Null(crate::FieldType),
+pub struct BindValue<DB: crate::OrmDatabase> {
+    value: Box<dyn BindArgument<DB>>,
 }
 
-impl Value {
-    pub(crate) fn field_type(&self) -> crate::FieldType {
-        match self {
-            Self::Bool(_) => crate::FieldType::Bool,
-            Self::I16(_) => crate::FieldType::I16,
-            Self::I32(_) => crate::FieldType::I32,
-            Self::I64(_) => crate::FieldType::I64,
-            Self::F32(_) => crate::FieldType::F32,
-            Self::F64(_) => crate::FieldType::F64,
-            Self::String(_) => crate::FieldType::String,
-            Self::Bytes(_) => crate::FieldType::Bytes,
-            Self::Json(_) => crate::FieldType::Json,
-            #[cfg(feature = "uuid")]
-            Self::Uuid(_) => crate::FieldType::Uuid,
-            #[cfg(feature = "chrono")]
-            Self::ChronoDate(_) => crate::FieldType::Date,
-            #[cfg(feature = "chrono")]
-            Self::ChronoTime(_) => crate::FieldType::Time,
-            #[cfg(feature = "chrono")]
-            Self::ChronoDateTime(_) => crate::FieldType::Timestamp,
-            #[cfg(feature = "chrono")]
-            Self::ChronoDateTimeUtc(_) | Self::ChronoDateTimeFixed(_) => {
-                crate::FieldType::TimestampTz
-            }
-            #[cfg(feature = "time")]
-            Self::TimeDate(_) => crate::FieldType::Date,
-            #[cfg(feature = "time")]
-            Self::TimeTime(_) => crate::FieldType::Time,
-            #[cfg(feature = "time")]
-            Self::TimePrimitiveDateTime(_) => crate::FieldType::Timestamp,
-            #[cfg(feature = "time")]
-            Self::TimeOffsetDateTime(_) => crate::FieldType::TimestampTz,
-            #[cfg(feature = "rust_decimal")]
-            Self::Decimal(_) => crate::FieldType::Numeric,
-            #[cfg(feature = "bigdecimal")]
-            Self::BigDecimal(_) => crate::FieldType::BigNumeric,
-            #[cfg(any(feature = "ipnetwork", feature = "ipnet"))]
-            Self::IpAddr(_) => crate::FieldType::IpAddr,
-            #[cfg(feature = "ipnetwork")]
-            Self::IpNetwork(_) => crate::FieldType::IpNetwork,
-            #[cfg(feature = "ipnet")]
-            Self::IpNet(_) => crate::FieldType::IpNet,
-            #[cfg(feature = "mac_address")]
-            Self::MacAddress(_) => crate::FieldType::MacAddress,
-            #[cfg(feature = "bit-vec")]
-            Self::BitVec(_) => crate::FieldType::BitVec,
-            #[cfg(feature = "postgres")]
-            Self::PostgresArray { .. } => crate::FieldType::PostgresArray,
-            #[cfg(feature = "postgres")]
-            Self::PostgresRange { .. } => crate::FieldType::PostgresRange,
-            Self::Null(field_type) => *field_type,
+trait BindArgument<DB: crate::OrmDatabase>: Send + Sync {
+    fn add(&self, arguments: &mut DB::SqlxArguments) -> Result<()>;
+    fn postgres_cast(&self) -> Option<&'static str>;
+    fn clone_box(&self) -> Box<dyn BindArgument<DB>>;
+}
+
+impl<DB: crate::OrmDatabase, T> BindArgument<DB> for T
+where
+    T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    DB::SqlxArguments: Arguments<Database = DB>,
+{
+    fn add(&self, arguments: &mut DB::SqlxArguments) -> Result<()> {
+        arguments
+            .add(self.clone())
+            .map_err(|error| Error::Query(format!("could not bind query value: {error}")))
+    }
+
+    fn clone_box(&self) -> Box<dyn BindArgument<DB>> {
+        Box::new(self.clone())
+    }
+
+    fn postgres_cast(&self) -> Option<&'static str> {
+        postgres_cast::<DB, T>()
+    }
+}
+
+impl<DB: crate::OrmDatabase> BindValue<DB>
+where
+    DB::SqlxArguments: Arguments<Database = DB>,
+{
+    pub fn new<T>(value: T) -> Self
+    where
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        Self {
+            value: Box::new(value),
+        }
+    }
+
+    pub(crate) fn add(&self, arguments: &mut DB::SqlxArguments) -> Result<()> {
+        self.value.add(arguments)
+    }
+
+    pub(crate) fn postgres_cast(&self) -> Option<&'static str> {
+        self.value.postgres_cast()
+    }
+
+    pub(crate) fn placeholder(&self, dialect: &dyn crate::Dialect, index: usize) -> String {
+        let placeholder = dialect.placeholder(index);
+        match (dialect.name(), self.postgres_cast()) {
+            ("postgres", Some(cast)) => format!("{placeholder}::{cast}"),
+            _ => placeholder,
         }
     }
 }
 
-pub trait IntoValue {
-    fn into_value(self) -> Value;
-
-    fn null_type() -> crate::FieldType;
-
-    fn null_value() -> Value {
-        Value::Null(Self::null_type())
+fn postgres_cast<DB, T>() -> Option<&'static str>
+where
+    DB: crate::OrmDatabase,
+    T: Type<DB>,
+{
+    match T::type_info().name().to_ascii_uppercase().as_str() {
+        "JSON" | "JSONB" => Some("JSONB"),
+        "NUMERIC" => Some("NUMERIC"),
+        "_BOOL" | "BOOL[]" | "BOOLEAN[]" => Some("BOOLEAN[]"),
+        "_INT2" | "INT2[]" | "SMALLINT[]" => Some("SMALLINT[]"),
+        "_INT4" | "INT4[]" | "INTEGER[]" => Some("INT4[]"),
+        "_INT8" | "INT8[]" | "BIGINT[]" => Some("INT8[]"),
+        "_FLOAT4" | "FLOAT4[]" | "REAL[]" => Some("REAL[]"),
+        "_FLOAT8" | "FLOAT8[]" | "DOUBLE PRECISION[]" => Some("DOUBLE PRECISION[]"),
+        "_TEXT" | "TEXT[]" => Some("TEXT[]"),
+        "_UUID" | "UUID[]" => Some("UUID[]"),
+        "INT4RANGE" => Some("INT4RANGE"),
+        "INT8RANGE" => Some("INT8RANGE"),
+        "NUMRANGE" => Some("NUMRANGE"),
+        "DATERANGE" => Some("DATERANGE"),
+        "TSRANGE" => Some("TSRANGE"),
+        "TSTZRANGE" => Some("TSTZRANGE"),
+        _ => None,
     }
 }
 
-impl IntoValue for Value {
-    fn into_value(self) -> Value {
-        self
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::String
-    }
-}
-
-impl IntoValue for bool {
-    fn into_value(self) -> Value {
-        Value::Bool(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::Bool
-    }
-}
-
-impl IntoValue for i16 {
-    fn into_value(self) -> Value {
-        Value::I16(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::I16
-    }
-}
-
-impl IntoValue for i32 {
-    fn into_value(self) -> Value {
-        Value::I32(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::I32
-    }
-}
-
-impl IntoValue for f32 {
-    fn into_value(self) -> Value {
-        Value::F32(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::F32
-    }
-}
-
-impl IntoValue for i64 {
-    fn into_value(self) -> Value {
-        Value::I64(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::I64
-    }
-}
-
-impl IntoValue for Vec<u8> {
-    fn into_value(self) -> Value {
-        Value::Bytes(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::Bytes
-    }
-}
-
-impl IntoValue for &[u8] {
-    fn into_value(self) -> Value {
-        Value::Bytes(self.to_vec())
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::Bytes
-    }
-}
-
-impl IntoValue for f64 {
-    fn into_value(self) -> Value {
-        Value::F64(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::F64
-    }
-}
-
-impl IntoValue for String {
-    fn into_value(self) -> Value {
-        Value::String(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::String
-    }
-}
-
-impl IntoValue for &str {
-    fn into_value(self) -> Value {
-        Value::String(self.to_owned())
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::String
-    }
-}
-
-impl IntoValue for serde_json::Value {
-    fn into_value(self) -> Value {
-        Value::Json(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::Json
-    }
-}
-
-impl IntoValue for &serde_json::Value {
-    fn into_value(self) -> Value {
-        Value::Json(self.clone())
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::Json
-    }
-}
-
-#[cfg(feature = "uuid")]
-impl IntoValue for uuid::Uuid {
-    fn into_value(self) -> Value {
-        Value::Uuid(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::Uuid
-    }
-}
-
-#[cfg(feature = "chrono")]
-macro_rules! impl_chrono_into_value {
-    ($ty:ty, $variant:ident, $field_type:ident) => {
-        impl IntoValue for $ty {
-            fn into_value(self) -> Value {
-                Value::$variant(self)
-            }
-
-            fn null_type() -> crate::FieldType {
-                crate::FieldType::$field_type
-            }
+impl<DB: crate::OrmDatabase> Clone for BindValue<DB> {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone_box(),
         }
-    };
-}
-
-#[cfg(feature = "chrono")]
-impl_chrono_into_value!(chrono::NaiveDate, ChronoDate, Date);
-#[cfg(feature = "chrono")]
-impl_chrono_into_value!(chrono::NaiveTime, ChronoTime, Time);
-#[cfg(feature = "chrono")]
-impl_chrono_into_value!(chrono::NaiveDateTime, ChronoDateTime, Timestamp);
-#[cfg(feature = "chrono")]
-impl_chrono_into_value!(
-    chrono::DateTime<chrono::Utc>,
-    ChronoDateTimeUtc,
-    TimestampTz
-);
-#[cfg(feature = "chrono")]
-impl_chrono_into_value!(
-    chrono::DateTime<chrono::FixedOffset>,
-    ChronoDateTimeFixed,
-    TimestampTz
-);
-
-#[cfg(feature = "time")]
-macro_rules! impl_time_into_value {
-    ($ty:ty, $variant:ident, $field_type:ident) => {
-        impl IntoValue for $ty {
-            fn into_value(self) -> Value {
-                Value::$variant(self)
-            }
-
-            fn null_type() -> crate::FieldType {
-                crate::FieldType::$field_type
-            }
-        }
-    };
-}
-
-#[cfg(feature = "time")]
-impl_time_into_value!(time::Date, TimeDate, Date);
-#[cfg(feature = "time")]
-impl_time_into_value!(time::Time, TimeTime, Time);
-#[cfg(feature = "time")]
-impl_time_into_value!(time::PrimitiveDateTime, TimePrimitiveDateTime, Timestamp);
-#[cfg(feature = "time")]
-impl_time_into_value!(time::OffsetDateTime, TimeOffsetDateTime, TimestampTz);
-
-#[cfg(feature = "rust_decimal")]
-impl IntoValue for rust_decimal::Decimal {
-    fn into_value(self) -> Value {
-        Value::Decimal(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::Numeric
-    }
-}
-
-#[cfg(feature = "bigdecimal")]
-impl IntoValue for bigdecimal::BigDecimal {
-    fn into_value(self) -> Value {
-        Value::BigDecimal(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::BigNumeric
-    }
-}
-
-#[cfg(feature = "ipnetwork")]
-impl IntoValue for ipnetwork::IpNetwork {
-    fn into_value(self) -> Value {
-        Value::IpNetwork(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::IpNetwork
-    }
-}
-
-#[cfg(any(feature = "ipnetwork", feature = "ipnet"))]
-impl IntoValue for std::net::IpAddr {
-    fn into_value(self) -> Value {
-        Value::IpAddr(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::IpAddr
-    }
-}
-
-#[cfg(feature = "ipnet")]
-impl IntoValue for ipnet::IpNet {
-    fn into_value(self) -> Value {
-        Value::IpNet(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::IpNet
-    }
-}
-
-#[cfg(feature = "mac_address")]
-impl IntoValue for mac_address::MacAddress {
-    fn into_value(self) -> Value {
-        Value::MacAddress(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::MacAddress
-    }
-}
-
-#[cfg(feature = "bit-vec")]
-impl IntoValue for bit_vec::BitVec {
-    fn into_value(self) -> Value {
-        Value::BitVec(self)
-    }
-
-    fn null_type() -> crate::FieldType {
-        crate::FieldType::BitVec
-    }
-}
-
-impl<T: IntoValue> IntoValue for Option<T> {
-    fn into_value(self) -> Value {
-        self.map(IntoValue::into_value)
-            .unwrap_or_else(T::null_value)
-    }
-
-    fn null_type() -> crate::FieldType {
-        T::null_type()
     }
 }
 
@@ -421,6 +107,22 @@ pub enum Operator {
     Lt,
     Lte,
     Like,
+    ILike,
+}
+
+impl Operator {
+    pub(crate) fn sql(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::Ne => "<>",
+            Self::Gt => ">",
+            Self::Gte => ">=",
+            Self::Lt => "<",
+            Self::Lte => "<=",
+            Self::Like => "LIKE",
+            Self::ILike => "LIKE",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -439,20 +141,6 @@ pub enum JsonOperator {
     StartsWith,
     EndsWith,
     StringContains,
-}
-
-impl Operator {
-    pub(crate) fn sql(self) -> &'static str {
-        match self {
-            Self::Eq => "=",
-            Self::Ne => "<>",
-            Self::Gt => ">",
-            Self::Gte => ">=",
-            Self::Lt => "<",
-            Self::Lte => "<=",
-            Self::Like => "LIKE",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -475,58 +163,154 @@ impl Field {
         self.name
     }
 
-    pub fn eq(self, value: impl IntoValue) -> Condition {
-        Condition::Compare(self, Operator::Eq, value.into_value())
+    pub fn eq<DB, T>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        Condition::Compare(self, Operator::Eq, BindValue::new(value))
     }
 
-    pub fn ne(self, value: impl IntoValue) -> Condition {
-        Condition::Compare(self, Operator::Ne, value.into_value())
+    pub fn ne<DB, T>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        Condition::Compare(self, Operator::Ne, BindValue::new(value))
     }
 
-    pub fn gt(self, value: impl IntoValue) -> Condition {
-        Condition::Compare(self, Operator::Gt, value.into_value())
+    pub fn gt<DB, T>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        Condition::Compare(self, Operator::Gt, BindValue::new(value))
     }
 
-    pub fn gte(self, value: impl IntoValue) -> Condition {
-        Condition::Compare(self, Operator::Gte, value.into_value())
+    pub fn gte<DB, T>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        Condition::Compare(self, Operator::Gte, BindValue::new(value))
     }
 
-    pub fn lt(self, value: impl IntoValue) -> Condition {
-        Condition::Compare(self, Operator::Lt, value.into_value())
+    pub fn lt<DB, T>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        Condition::Compare(self, Operator::Lt, BindValue::new(value))
     }
 
-    pub fn lte(self, value: impl IntoValue) -> Condition {
-        Condition::Compare(self, Operator::Lte, value.into_value())
+    pub fn lte<DB, T>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        Condition::Compare(self, Operator::Lte, BindValue::new(value))
     }
 
-    pub fn like(self, value: impl IntoValue) -> Condition {
-        Condition::Compare(self, Operator::Like, value.into_value())
+    pub fn like<DB, T>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        Condition::Compare(self, Operator::Like, BindValue::new(value))
     }
 
-    pub fn is_null(self) -> Condition {
-        Condition::IsNull(self, true)
+    pub fn ilike<DB, T>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        Condition::Compare(self, Operator::ILike, BindValue::new(value))
     }
 
-    pub fn is_not_null(self) -> Condition {
-        Condition::IsNull(self, false)
+    pub fn in_values<DB, T>(self, values: impl IntoIterator<Item = T>) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        Condition::In(
+            self,
+            values.into_iter().map(BindValue::new).collect(),
+            false,
+        )
     }
 
-    pub fn is_true(self) -> Condition {
-        self.eq(true)
+    pub fn not_in_values<DB, T>(self, values: impl IntoIterator<Item = T>) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        Condition::In(self, values.into_iter().map(BindValue::new).collect(), true)
+    }
+
+    pub fn is_null<DB>(self) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+    {
+        Condition::IsNull(self, true, PhantomData)
+    }
+
+    pub fn column_eq<DB>(self, other: &'static str) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+    {
+        Condition::ColumnCompare(self, Operator::Eq, Field::new(other))
+    }
+
+    pub fn column_ne<DB>(self, other: &'static str) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+    {
+        Condition::ColumnCompare(self, Operator::Ne, Field::new(other))
+    }
+
+    pub fn is_not_null<DB>(self) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+    {
+        Condition::IsNull(self, false, PhantomData)
+    }
+
+    pub fn is_true<DB>(self) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+    {
+        Condition::Compare(self, Operator::Eq, DB::bool_parameter(true))
+    }
+
+    pub fn is_false<DB>(self) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+    {
+        Condition::Compare(self, Operator::Eq, DB::bool_parameter(false))
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ModelField<T> {
     field: Field,
-    _type: std::marker::PhantomData<fn() -> T>,
+    _type: PhantomData<fn() -> T>,
 }
 
 impl<T> ModelField<T> {
     pub const fn new(name: &'static str) -> Self {
         Self {
             field: Field::new(name),
-            _type: std::marker::PhantomData,
+            _type: PhantomData,
         }
     }
 
@@ -547,47 +331,127 @@ impl<T> ModelField<T> {
     }
 }
 
-impl<T: IntoValue> ModelField<T> {
-    pub fn eq(self, value: T) -> Condition {
+impl<T> ModelField<T> {
+    pub fn eq<DB>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
         self.field.eq(value)
     }
 
-    pub fn ne(self, value: T) -> Condition {
+    pub fn ne<DB>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
         self.field.ne(value)
     }
 
-    pub fn gt(self, value: T) -> Condition {
+    pub fn gt<DB>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
         self.field.gt(value)
     }
 
-    pub fn gte(self, value: T) -> Condition {
+    pub fn gte<DB>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
         self.field.gte(value)
     }
 
-    pub fn lt(self, value: T) -> Condition {
+    pub fn lt<DB>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
         self.field.lt(value)
     }
 
-    pub fn lte(self, value: T) -> Condition {
+    pub fn lte<DB>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
         self.field.lte(value)
     }
 
-    pub fn like(self, value: T) -> Condition {
+    pub fn in_values<DB>(self, values: impl IntoIterator<Item = T>) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        self.field.in_values(values)
+    }
+
+    pub fn not_in_values<DB>(self, values: impl IntoIterator<Item = T>) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        self.field.not_in_values(values)
+    }
+
+    pub fn like<DB>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
         self.field.like(value)
     }
 
-    pub fn is_null(self) -> Condition {
+    pub fn ilike<DB>(self, value: T) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+        T: Clone + Send + Sync + 'static + Type<DB> + for<'q> Encode<'q, DB>,
+    {
+        self.field.ilike(value)
+    }
+
+    pub fn is_null<DB>(self) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+    {
         self.field.is_null()
     }
 
-    pub fn is_not_null(self) -> Condition {
+    pub fn is_not_null<DB>(self) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+    {
         self.field.is_not_null()
     }
 }
 
 impl ModelField<bool> {
-    pub fn is_true(self) -> Condition {
+    pub fn is_true<DB>(self) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+    {
         self.field.is_true()
+    }
+
+    pub fn is_false<DB>(self) -> Condition<DB>
+    where
+        DB: crate::OrmDatabase,
+        DB::SqlxArguments: Arguments<Database = DB>,
+    {
+        self.field.is_false()
     }
 }
 
@@ -611,16 +475,46 @@ impl OrderBy {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Condition {
-    Compare(Field, Operator, Value),
-    IsNull(Field, bool),
-    JsonLookup(Field, &'static [&'static str], JsonOperator, Value),
-    And(Box<Condition>, Box<Condition>),
-    Or(Box<Condition>, Box<Condition>),
+pub enum Condition<DB: crate::OrmDatabase> {
+    Compare(Field, Operator, BindValue<DB>),
+    ColumnCompare(Field, Operator, Field),
+    In(Field, Vec<BindValue<DB>>, bool),
+    IsNull(Field, bool, PhantomData<fn() -> DB>),
+    JsonLookup(
+        Field,
+        &'static [&'static str],
+        JsonOperator,
+        serde_json::Value,
+        PhantomData<fn() -> DB>,
+    ),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
 }
 
-impl Condition {
+impl<DB: crate::OrmDatabase> Clone for Condition<DB> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Compare(field, operator, value) => {
+                Self::Compare(*field, *operator, value.clone())
+            }
+            Self::ColumnCompare(left, operator, right) => {
+                Self::ColumnCompare(*left, *operator, *right)
+            }
+            Self::In(field, values, negated) => Self::In(*field, values.clone(), *negated),
+            Self::IsNull(field, value, _) => Self::IsNull(*field, *value, PhantomData),
+            Self::JsonLookup(field, path, operator, value, _) => {
+                Self::JsonLookup(*field, path, *operator, value.clone(), PhantomData)
+            }
+            Self::And(left, right) => Self::And(left.clone(), right.clone()),
+            Self::Or(left, right) => Self::Or(left.clone(), right.clone()),
+        }
+    }
+}
+
+impl<DB: crate::OrmDatabase> Condition<DB>
+where
+    DB::SqlxArguments: Arguments<Database = DB>,
+{
     pub fn and(self, other: Self) -> Self {
         Self::And(Box::new(self), Box::new(other))
     }
@@ -633,41 +527,64 @@ impl Condition {
         field: Field,
         path: &'static [&'static str],
         operator: JsonOperator,
-        value: Value,
+        value: serde_json::Value,
     ) -> Self {
-        Self::JsonLookup(field, path, operator, value)
+        Self::JsonLookup(field, path, operator, value, PhantomData)
     }
 
     pub(crate) fn render(
         &self,
         dialect: &dyn crate::Dialect,
-        binds: &mut Vec<Value>,
+        binds: &mut Vec<BindValue<DB>>,
     ) -> Result<String> {
         match self {
             Self::Compare(field, operator, value) => {
-                let column = dialect.quote_identifier(field.name())?;
-                if matches!(value, Value::Null(_)) {
-                    let is_null = *operator == Operator::Eq;
-                    return Ok(format!(
-                        "{column} IS {}NULL",
-                        if is_null { "" } else { "NOT " }
-                    ));
-                }
+                let column = validate_qualified_identifier(dialect, field.name())?;
                 binds.push(value.clone());
-                Ok(format!(
-                    "{column} {} {}",
-                    operator.sql(),
-                    dialect.placeholder_for_value(binds.len(), value)?
-                ))
+                let placeholder = binds
+                    .last()
+                    .expect("value was just pushed")
+                    .placeholder(dialect, binds.len());
+                if *operator == Operator::ILike {
+                    Ok(format!("LOWER({column}) LIKE LOWER({placeholder})"))
+                } else {
+                    Ok(format!("{column} {} {}", operator.sql(), placeholder))
+                }
             }
-            Self::IsNull(field, is_null) => Ok(format!(
+            Self::IsNull(field, is_null, _) => Ok(format!(
                 "{} IS {}NULL",
-                dialect.quote_identifier(field.name())?,
+                validate_qualified_identifier(dialect, field.name())?,
                 if *is_null { "" } else { "NOT " }
             )),
-            Self::JsonLookup(field, path, operator, value) => {
-                dialect.render_json_lookup(field.name(), path, *operator, value, binds)
+            Self::In(field, values, negated) => {
+                let column = validate_qualified_identifier(dialect, field.name())?;
+                if values.is_empty() {
+                    return Ok(if *negated { "1=1" } else { "1=0" }.to_owned());
+                }
+                let placeholders = values
+                    .iter()
+                    .map(|value| {
+                        binds.push(value.clone());
+                        Ok(binds
+                            .last()
+                            .expect("value was just pushed")
+                            .placeholder(dialect, binds.len()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(format!(
+                    "{column} {}IN ({})",
+                    if *negated { "NOT " } else { "" },
+                    placeholders.join(", ")
+                ))
             }
+            Self::JsonLookup(field, path, operator, value, _) => crate::query::render_json_lookup(
+                dialect,
+                field.name(),
+                path,
+                *operator,
+                value,
+                binds,
+            ),
             Self::And(left, right) | Self::Or(left, right) => {
                 let joiner = if matches!(self, Self::And(_, _)) {
                     " AND "
@@ -681,6 +598,12 @@ impl Condition {
                     right.render(dialect, binds)?
                 ))
             }
+            Self::ColumnCompare(left, operator, right) => Ok(format!(
+                "{} {} {}",
+                validate_qualified_identifier(dialect, left.name())?,
+                operator.sql(),
+                validate_qualified_identifier(dialect, right.name())?
+            )),
         }
     }
 }
@@ -689,4 +612,14 @@ pub(crate) fn validate_identifier(dialect: &dyn crate::Dialect, name: &str) -> R
     dialect
         .quote_identifier(name)
         .map_err(|_| Error::InvalidIdentifier(name.to_owned()))
+}
+
+pub(crate) fn validate_qualified_identifier(
+    dialect: &dyn crate::Dialect,
+    name: &str,
+) -> Result<String> {
+    name.split('.')
+        .map(|part| validate_identifier(dialect, part))
+        .collect::<Result<Vec<_>>>()
+        .map(|parts| parts.join("."))
 }

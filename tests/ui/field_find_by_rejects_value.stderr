@@ -1,0 +1,5 @@
+error: `find_by` does not accept a value
+ --> tests/ui/field_find_by_rejects_value.rs:5:11
+  |
+5 |     #[orm(find_by(name))]
+  |           ^^^^^^^

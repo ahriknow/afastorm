@@ -3,6 +3,9 @@
 `#[derive(Model)]` 会为具名字段结构体生成表元数据、行解码、值转换和类型化字段代理。使用
 Repository 前必须注册模型；注册本身不会创建或迁移数据库表。
 
+每个字段代理都会生成关联常量，因此可直接使用 `User::id.asc()` 和 `User::id.desc()`。
+旧的 `User::id()` 函数形式不会生成。
+
 ```rust,ignore
 use afastorm::Model;
 
@@ -26,6 +29,29 @@ struct User {
 `#[orm(table = "...")]` 和 `#[orm(column = "...")]` 可分别覆盖表名和字段对应的列名。每个模型
 最多声明一个主键、软删除字段和版本字段；`auto_increment` 必须与主键一起使用。
 
+String 字段使用后端适当的映射。MySQL 默认使用 `VARCHAR(255)`；使用
+`#[orm(length = 512)]` 可生成 `VARCHAR(512)`，使用 `#[orm(text)]` 可生成 `TEXT`。
+这些属性要求字段是非空的 `String`，且不能同时使用。MySQL 不允许在 `TEXT` 上使用内联
+`UNIQUE`约束；请改用长度受限的 `VARCHAR`、哈希列或前缀索引。
+
+在模型级 `#[orm(...)]` 属性中添加 `ignore_migration`，可使模型不参与 schema snapshot、
+schema 语句生成和 `create_registered_tables`。该模型仍会注册，仍可使用 Repository。
+
+对不属于数据库 schema 的 Rust 字段使用 `#[orm(ignore)]`：
+
+```rust,ignore
+#[derive(Debug, Model)]
+struct User {
+    id: i64,
+    #[orm(ignore)]
+    local_cache: LocalCache,
+}
+```
+
+被忽略字段不会进入 schema 元数据、生成的 SQL 值、字段代理或数据库行解码。它必须实现
+`Default`，以便 afastorm 从数据库行构造模型；该字段不能与其他 `#[orm(...)]` 字段属性组合。
+如果模型还派生 SQLx `FromRow`，需为该字段添加 `#[sqlx(skip)]`。
+
 ## 生成式 `find_by` 方法
 
 字段上的 `#[orm(find_by)]` 会生成单字段查找；模型上的 `find_by(...)` 会生成组合查找，多个值
@@ -47,6 +73,8 @@ struct User {
 上述声明会生成 `find_by_email` 和 `find_by_tenant_id_username`。模型级属性使用 Rust 字段名，
 不是数据库列名；即使字段使用 `#[orm(column = "...")]` 重命名，查找属性仍写 Rust 字段名。
 重复的方法名和未知字段会导致编译失败。可以重复声明多个模型级 `find_by(...)`。
+字段级 `find_by` 不接受参数；模型级 `find_by(...)` 必须指定一个或多个有效字段名。无效声明会在
+宏展开阶段报错。
 
 方法由模型专属扩展 trait 提供，调用处需要导入该 trait：
 
@@ -64,7 +92,8 @@ let user = orm.repo::<User>()?
 
 ## 生成式 JSON 查询
 
-通过可重复的模型级 `find_json` 声明固定 JSON 路径及可用操作：
+通过可重复的模型级 `find_json` 声明固定 JSON 路径及可用操作。字段级 `find_json` 不允许使用；
+每条模型级声明都必须指定 JSON 路径和一个或多个操作：
 
 ```rust,ignore
 #[derive(Debug, Model)]
@@ -100,7 +129,8 @@ derive 阶段报错。宏检查的是 Rust 模型声明，不会在编译时读�
 相等和包含的值可用 `json!(...)` 构造，包括 JSON `null`。JSON `null` 与 SQL `NULL` 不同；
 SQL 空值或不存在的路径不会匹配这些查找。`like` 中 `%`、`_` 是 SQL 通配符，其余字符串方法
 按区分大小写的字面值匹配。SQLite 使用 JSON1；PostgreSQL 默认将 JSON 字段映射为 JSONB。
-自定义 `Dialect` 若未实现 `render_json_lookup`，会明确返回不支持错误。
+SQLite 和 PostgreSQL 支持这些 JSON 路径查询；MySQL 支持原生 JSON 存储，但暂不支持 `find_json`
+查询。自定义 `Dialect` 若未实现 `render_json_lookup`，会明确返回不支持错误。
 
 ## 支持的模型字段类型
 
@@ -112,22 +142,26 @@ SQL 空值或不存在的路径不会匹配这些查找。`like` 中 `%`、`_` �
 - `chrono`：`NaiveDate`、`NaiveTime`、`NaiveDateTime`、`DateTime<Utc>` 和
   `DateTime<FixedOffset>`。
 - `time`：`Date`、`Time`、`PrimitiveDateTime` 和 `OffsetDateTime`。
-- `rust_decimal`：`rust_decimal::Decimal`；`bigdecimal`：`bigdecimal::BigDecimal`。
+- `rust_decimal`：PostgreSQL 和 MySQL 支持 `rust_decimal::Decimal`；`bigdecimal`：支持
+  `bigdecimal::BigDecimal`。
 - `ipnetwork`：`IpAddr`、`ipnetwork::IpNetwork`；`ipnet`：`IpAddr`、`ipnet::IpNet`。
 - `mac_address`：`mac_address::MacAddress`；`bit-vec`：`bit_vec::BitVec`。
 
-`sqlx::FromRow` 对模型不是必需的，afastorm 会自行解码派生模型；直接使用 SQLx 查询结果结构体
-时仍可使用它。
+`sqlx::FromRow` 对模型不是必需的，afastorm 会自行解码派生模型；它也可用于 ORM
+`query_as` 返回的自定义结果结构体。
+SQLx 的 SQLite 驱动不支持 `rust_decimal` 和 `bigdecimal` 类型。
 
 ## 自定义类型
 
 任意 newtype、具有不同 Rust 类型名的类型别名和自定义 SQLx 类型目前不能直接作为 derive 模型
-字段。仅实现 `IntoValue`、SQLx 的 `Type`/`Encode`/`Decode` 或 `PgArrayElement` 并不会注册模型
-字段类型及 schema 映射。PostgreSQL 用户自定义 enum 和 composite 字段也不受支持。
+字段。SQLx JSON wrapper 可通过 `#[orm(json)]` 声明字段类型；它必须为所选数据库实现 SQLx 的
+`Type`、`Encode` 和 `Decode`，ORM 会将其映射为 SQLite `TEXT`、PostgreSQL `JSONB` 或 MySQL `JSON`。其他
+自定义 newtype 和 SQLx 类型暂不支持。PostgreSQL 用户自定义 enum 和 composite 字段也不受支持。
 
-自定义查询结果可在所选驱动支持解码时通过 `Orm::query_as` 和 SQLx `FromRow` 使用。持久化自定义
-字段可考虑在应用边界与 `String` 等内置类型相互转换，或手动实现 `Model`；当前没有 derive codec
-属性。
+自定义 SQL 可通过 `Orm::query_as` 或 `SelectBuilder` 执行。查询构造器支持内连接（`join`）、
+左连接和右连接；用法见[Repository 与查询](./repositories.md)。连接标识符（如 `users.id`）会
+校验，过滤值仍使用绑定参数。更复杂的连接条件或 SQL 功能可使用 `Orm::query_as`。非 JSON 的持久化
+自定义字段可考虑在应用边界与 `String` 等内置类型相互转换，或手动实现 `Model`。
 
 启用 `postgres` 后，模型可使用 `PgArray<T>` 和 `PgRange<T>`；支持元素、范围和限制见
 [PostgreSQL 类型](./postgres.md)。它们不能用作 SQLite 模型字段。
@@ -150,6 +184,8 @@ SQL 空值或不存在的路径不会匹配这些查找。`like` 中 `%`、`_` �
 ## 注册模型
 
 ```rust,ignore
+use afastorm::{IndexDefinition, ModelRegistry};
+
 let registry = ModelRegistry::new()
     .register::<User>()
     .register::<Post>();
@@ -158,3 +194,22 @@ let users = orm.repo::<User>()?;
 ```
 
 注册表为 Repository、schema 快照和集成层提供元数据。数据库表结构由迁移负责创建和演进。
+
+## 注册索引
+
+通过 `ModelRegistry::index` 注册索引：
+
+```rust,ignore
+let registry = ModelRegistry::new()
+    .register::<User>()
+    .index(
+        IndexDefinition::new("idx_users_display_name", "users")
+            .column("display_name"),
+    );
+let orm = orm.with_models(registry);
+orm.create_registered_tables().await?;
+```
+
+索引定义会纳入 schema 快照和注册表建表操作。可多次调用 `.column(...)` 创建联合索引，并通过
+`.unique()` 声明唯一索引。MySQL 不支持部分索引；`String` 字段映射为 `VARCHAR(255)`，
+唯一字段和 String 索引列可直接建立索引，无需前缀长度。详见[MySQL 类型](./mysql.md)。

@@ -1,5 +1,0 @@
-error: soft_delete fields must be Option<T>
- --> tests/ui/soft_delete_requires_option.rs:6:17
-  |
-6 |     deleted_at: String,
-  |                 ^^^^^^

@@ -1,22 +1,307 @@
 use crate::{
-    Condition, Dialect, Error, JsonOperator, OrderBy, Result, SortDirection, Value,
-    field::validate_identifier,
+    BindValue, Condition, DefaultDatabase, Dialect, Error, Field, JsonOperator, ModelField,
+    OrderBy, OrmDatabase, Result, SortDirection,
+    field::{validate_identifier, validate_qualified_identifier},
 };
 
-#[derive(Clone, Debug, Default)]
-pub struct Statement {
+#[derive(Clone)]
+pub struct Statement<DB: OrmDatabase = DefaultDatabase> {
     pub sql: String,
-    pub binds: Vec<Value>,
+    pub binds: Vec<BindValue<DB>>,
+    pub(crate) marker: std::marker::PhantomData<fn() -> DB>,
 }
 
-impl Statement {
-    pub fn from_sql(dialect: &dyn Dialect, sql: &str, binds: Vec<Value>) -> Result<Self> {
-        let sql = rewrite_placeholders(dialect, sql, &binds)?;
-        Ok(Self { sql, binds })
+impl<DB: OrmDatabase> std::fmt::Debug for Statement<DB> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Statement")
+            .field("sql", &self.sql)
+            .field("bind_count", &self.binds.len())
+            .finish()
     }
 }
 
-fn rewrite_placeholders(dialect: &dyn Dialect, sql: &str, binds: &[Value]) -> Result<String> {
+impl<DB: OrmDatabase> Default for Statement<DB> {
+    fn default() -> Self {
+        Self {
+            sql: String::new(),
+            binds: Vec::new(),
+            marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<DB: OrmDatabase> Statement<DB> {
+    pub fn from_sql(dialect: &DB::Dialect, sql: &str, binds: Vec<BindValue<DB>>) -> Result<Self> {
+        let sql = rewrite_placeholders(dialect, sql, &binds)?;
+        Ok(Self {
+            sql,
+            binds,
+            marker: std::marker::PhantomData,
+        })
+    }
+}
+
+pub struct InsertBuilder<'a, DB: OrmDatabase> {
+    dialect: &'a dyn Dialect,
+    table: String,
+    values: Vec<(String, InsertValue<DB>)>,
+    returning: Option<String>,
+}
+
+enum InsertValue<DB: OrmDatabase> {
+    Bound(BindValue<DB>),
+    CurrentTimestamp,
+}
+
+impl<'a, DB: OrmDatabase> InsertBuilder<'a, DB>
+where
+    DB::SqlxArguments: sqlx::Arguments<Database = DB>,
+{
+    pub fn into(dialect: &'a dyn Dialect, table: &str) -> Self {
+        Self {
+            dialect,
+            table: table.to_owned(),
+            values: Vec::new(),
+            returning: None,
+        }
+    }
+
+    pub fn value<V>(mut self, column: &'static str, value: V) -> Self
+    where
+        V: Clone + Send + Sync + 'static + sqlx::Type<DB> + for<'q> sqlx::Encode<'q, DB>,
+    {
+        self.values
+            .push((column.to_owned(), InsertValue::Bound(BindValue::new(value))));
+        self
+    }
+
+    pub fn value_field<T>(self, field: ModelField<T>, value: T) -> Self
+    where
+        T: Clone + Send + Sync + 'static + sqlx::Type<DB> + for<'q> sqlx::Encode<'q, DB>,
+    {
+        self.value(field.name(), value)
+    }
+
+    pub fn current_timestamp(mut self, column: &'static str) -> Self {
+        self.values
+            .push((column.to_owned(), InsertValue::CurrentTimestamp));
+        self
+    }
+
+    pub fn current_timestamp_field<T>(self, field: ModelField<T>) -> Self {
+        self.current_timestamp(field.name())
+    }
+
+    pub fn returning(mut self, column: &str) -> Self {
+        self.returning = Some(column.to_owned());
+        self
+    }
+
+    pub fn returning_field<T>(self, field: ModelField<T>) -> Self {
+        self.returning(field.name())
+    }
+
+    pub fn build(self) -> Result<Statement<DB>> {
+        if self.values.is_empty() {
+            return Err(Error::Query(
+                "insert requires at least one value".to_owned(),
+            ));
+        }
+        let table = validate_identifier(self.dialect, &self.table)?;
+        let columns = self
+            .values
+            .iter()
+            .map(|(column, _)| validate_identifier(self.dialect, column))
+            .collect::<Result<Vec<_>>>()?;
+        let mut binds = Vec::new();
+        let expressions = self
+            .values
+            .iter()
+            .map(|(_, value)| match value {
+                InsertValue::Bound(value) => {
+                    binds.push(value.clone());
+                    Ok(binds
+                        .last()
+                        .expect("value was just pushed")
+                        .placeholder(self.dialect, binds.len()))
+                }
+                InsertValue::CurrentTimestamp => Ok(self
+                    .dialect
+                    .current_value(crate::FieldType::TimestampTz)
+                    .to_owned()),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut sql = format!(
+            "INSERT INTO {table} ({}) VALUES ({})",
+            columns.join(", "),
+            expressions.join(", ")
+        );
+        if let Some(returning) = self.returning {
+            sql.push_str(" RETURNING ");
+            sql.push_str(&validate_identifier(self.dialect, &returning)?);
+        }
+        Ok(Statement {
+            sql,
+            binds,
+            marker: std::marker::PhantomData,
+        })
+    }
+}
+
+enum UpdateValue<DB: OrmDatabase> {
+    Bound(BindValue<DB>),
+    CurrentTimestamp,
+}
+
+pub struct UpdateBuilder<'a, DB: OrmDatabase> {
+    dialect: &'a dyn Dialect,
+    table: String,
+    values: Vec<(String, UpdateValue<DB>)>,
+    conditions: Vec<Condition<DB>>,
+}
+
+impl<'a, DB: OrmDatabase> UpdateBuilder<'a, DB>
+where
+    DB::SqlxArguments: sqlx::Arguments<Database = DB>,
+{
+    pub fn table(dialect: &'a dyn Dialect, table: &str) -> Self {
+        Self {
+            dialect,
+            table: table.to_owned(),
+            values: Vec::new(),
+            conditions: Vec::new(),
+        }
+    }
+
+    pub fn set<V>(mut self, column: &'static str, value: V) -> Self
+    where
+        V: Clone + Send + Sync + 'static + sqlx::Type<DB> + for<'q> sqlx::Encode<'q, DB>,
+    {
+        self.values
+            .push((column.to_owned(), UpdateValue::Bound(BindValue::new(value))));
+        self
+    }
+
+    pub fn set_field<T>(self, field: ModelField<T>, value: T) -> Self
+    where
+        T: Clone + Send + Sync + 'static + sqlx::Type<DB> + for<'q> sqlx::Encode<'q, DB>,
+    {
+        self.set(field.name(), value)
+    }
+
+    pub fn set_current_timestamp(mut self, column: &'static str) -> Self {
+        self.values
+            .push((column.to_owned(), UpdateValue::CurrentTimestamp));
+        self
+    }
+
+    pub fn set_current_timestamp_field<T>(self, field: ModelField<T>) -> Self {
+        self.set_current_timestamp(field.name())
+    }
+
+    pub fn filter(mut self, condition: Condition<DB>) -> Self {
+        self.conditions.push(condition);
+        self
+    }
+
+    pub fn build(self) -> Result<Statement<DB>> {
+        if self.values.is_empty() {
+            return Err(Error::Query(
+                "update requires at least one value".to_owned(),
+            ));
+        }
+        if self.conditions.is_empty() {
+            return Err(Error::Query(
+                "update requires at least one condition".to_owned(),
+            ));
+        }
+        let table = validate_identifier(self.dialect, &self.table)?;
+        let mut binds = Vec::new();
+        let mut assignments = Vec::with_capacity(self.values.len());
+        for (column, value) in self.values {
+            let column = validate_identifier(self.dialect, &column)?;
+            let expression = match value {
+                UpdateValue::Bound(value) => {
+                    binds.push(value);
+                    binds
+                        .last()
+                        .expect("value was just pushed")
+                        .placeholder(self.dialect, binds.len())
+                }
+                UpdateValue::CurrentTimestamp => self
+                    .dialect
+                    .current_value(crate::FieldType::TimestampTz)
+                    .to_owned(),
+            };
+            assignments.push(format!("{column} = {expression}"));
+        }
+        let conditions = self
+            .conditions
+            .iter()
+            .map(|condition| condition.render(self.dialect, &mut binds))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Statement {
+            sql: format!(
+                "UPDATE {table} SET {} WHERE {}",
+                assignments.join(", "),
+                conditions.join(" AND ")
+            ),
+            binds,
+            marker: std::marker::PhantomData,
+        })
+    }
+}
+
+pub struct DeleteBuilder<'a, DB: OrmDatabase> {
+    dialect: &'a dyn Dialect,
+    table: String,
+    conditions: Vec<Condition<DB>>,
+}
+
+impl<'a, DB: OrmDatabase> DeleteBuilder<'a, DB>
+where
+    DB::SqlxArguments: sqlx::Arguments<Database = DB>,
+{
+    pub fn from(dialect: &'a dyn Dialect, table: &str) -> Self {
+        Self {
+            dialect,
+            table: table.to_owned(),
+            conditions: Vec::new(),
+        }
+    }
+
+    pub fn filter(mut self, condition: Condition<DB>) -> Self {
+        self.conditions.push(condition);
+        self
+    }
+
+    pub fn build(self) -> Result<Statement<DB>> {
+        if self.conditions.is_empty() {
+            return Err(Error::Query(
+                "delete requires at least one condition".to_owned(),
+            ));
+        }
+        let table = validate_identifier(self.dialect, &self.table)?;
+        let mut binds = Vec::new();
+        let conditions = self
+            .conditions
+            .iter()
+            .map(|condition| condition.render(self.dialect, &mut binds))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Statement {
+            sql: format!("DELETE FROM {table} WHERE {}", conditions.join(" AND ")),
+            binds,
+            marker: std::marker::PhantomData,
+        })
+    }
+}
+
+fn rewrite_placeholders<DB: OrmDatabase>(
+    dialect: &dyn Dialect,
+    sql: &str,
+    binds: &[BindValue<DB>],
+) -> Result<String> {
     let bind_count = binds.len();
     if dialect.name() == "sqlite" {
         let count = count_placeholders(sql)?;
@@ -34,8 +319,16 @@ fn rewrite_placeholders(dialect: &dyn Dialect, sql: &str, binds: &[Value]) -> Re
     let mut bind_index = 0;
     let mut state = SqlLexState::Normal;
     while index < bytes.len() {
+        if matches!(&state, SqlLexState::Normal)
+            && let Some((end, delimiter)) = dollar_quote_delimiter(bytes, index)
+        {
+            output.push_str(&sql[index..end]);
+            state = SqlLexState::DollarQuoted(delimiter);
+            index = end;
+            continue;
+        }
         let byte = bytes[index];
-        match state {
+        match &state {
             SqlLexState::Normal => match byte {
                 b'\'' => {
                     output.push('\'');
@@ -73,9 +366,13 @@ fn rewrite_placeholders(dialect: &dyn Dialect, sql: &str, binds: &[Value]) -> Re
                             "query has more placeholders than bound values".to_owned(),
                         ));
                     }
-                    output.push_str(
-                        &dialect.placeholder_for_value(bind_index, &binds[bind_index - 1])?,
-                    );
+                    let bind = &binds[bind_index - 1];
+                    let placeholder = if sql[index + 1..].trim_start().starts_with("::") {
+                        dialect.placeholder(bind_index)
+                    } else {
+                        bind.placeholder(dialect, bind_index)
+                    };
+                    output.push_str(&placeholder);
                     index += 1;
                 }
                 _ => copy_char(sql, &mut index, &mut output),
@@ -135,6 +432,13 @@ fn rewrite_placeholders(dialect: &dyn Dialect, sql: &str, binds: &[Value]) -> Re
                     copy_char(sql, &mut index, &mut output);
                 }
             }
+            SqlLexState::DollarQuoted(delimiter) if bytes[index..].starts_with(delimiter) => {
+                output.push_str(&sql[index..index + delimiter.len()]);
+                index += delimiter.len();
+                state = SqlLexState::Normal;
+                continue;
+            }
+            SqlLexState::DollarQuoted(_) => copy_char(sql, &mut index, &mut output),
         }
     }
     if bind_index != bind_count {
@@ -183,8 +487,15 @@ fn count_placeholders(sql: &str) -> Result<usize> {
     let bytes = sql.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
+        if matches!(&state, SqlLexState::Normal)
+            && let Some((end, delimiter)) = dollar_quote_delimiter(bytes, index)
+        {
+            state = SqlLexState::DollarQuoted(delimiter);
+            index = end;
+            continue;
+        }
         let byte = bytes[index];
-        match state {
+        match &state {
             SqlLexState::Normal => match byte {
                 b'\'' => state = SqlLexState::SingleQuoted,
                 b'"' => state = SqlLexState::DoubleQuoted,
@@ -214,6 +525,12 @@ fn count_placeholders(sql: &str) -> Result<usize> {
                 state = SqlLexState::Normal;
                 index += 1;
             }
+            SqlLexState::DollarQuoted(delimiter) if bytes[index..].starts_with(delimiter) => {
+                index += delimiter.len();
+                state = SqlLexState::Normal;
+                continue;
+            }
+            SqlLexState::DollarQuoted(_) => {}
             _ => {}
         }
         index += 1;
@@ -221,7 +538,25 @@ fn count_placeholders(sql: &str) -> Result<usize> {
     Ok(count)
 }
 
-#[derive(Clone, Copy)]
+fn dollar_quote_delimiter(bytes: &[u8], index: usize) -> Option<(usize, Vec<u8>)> {
+    if bytes.get(index) != Some(&b'$') {
+        return None;
+    }
+    let end = bytes[index + 1..].iter().position(|byte| *byte == b'$')? + index + 1;
+    let tag = &bytes[index + 1..end];
+    if !tag.is_empty()
+        && (!tag[0].is_ascii_alphabetic() && tag[0] != b'_'
+            || !tag[1..]
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_'))
+    {
+        return None;
+    }
+    let delimiter = bytes[index..=end].to_vec();
+    Some((end + 1, delimiter))
+}
+
+#[derive(Clone)]
 enum SqlLexState {
     Normal,
     SingleQuoted,
@@ -229,6 +564,7 @@ enum SqlLexState {
     BacktickQuoted,
     LineComment,
     BlockComment,
+    DollarQuoted(Vec<u8>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -237,14 +573,17 @@ pub struct QueryResult {
     pub last_insert_id: Option<i64>,
 }
 
-pub(crate) fn render_sqlite_json_lookup(
+pub(crate) fn render_sqlite_json_lookup<DB: OrmDatabase>(
     dialect: &dyn Dialect,
     column: &str,
     path: &[&str],
     operator: JsonOperator,
-    value: &Value,
-    binds: &mut Vec<Value>,
-) -> Result<String> {
+    value: &serde_json::Value,
+    binds: &mut Vec<BindValue<DB>>,
+) -> Result<String>
+where
+    DB::SqlxArguments: sqlx::Arguments<Database = DB>,
+{
     let column = dialect.quote_identifier(column)?;
     if matches!(
         operator,
@@ -265,36 +604,34 @@ pub(crate) fn render_sqlite_json_lookup(
     match operator {
         JsonOperator::HasKey | JsonOperator::HasAnyKeys | JsonOperator::HasAllKeys => {
             if operator == JsonOperator::HasKey {
-                let Value::String(_) = value else {
+                let serde_json::Value::String(_) = value else {
                     return Err(invalid_json_lookup_value(operator));
                 };
                 let type_path = bind_json_path(dialect, path, binds)?;
                 let each_path = bind_json_path(dialect, path, binds)?;
-                let key_placeholder = bind_value(dialect, binds, value.clone())?;
+                let key_placeholder =
+                    bind_string(dialect, binds, value.as_str().unwrap().to_owned());
                 return Ok(format!(
                     "json_type({column}, {type_path}) = 'object' AND EXISTS (SELECT 1 FROM json_each({column}, {each_path}) AS json_entry WHERE json_entry.key = {key_placeholder})"
                 ));
             }
-            let Value::Json(serde_json::Value::Array(keys)) = value else {
+            let serde_json::Value::Array(keys) = value else {
                 return Err(invalid_json_lookup_value(operator));
             };
             if !keys.iter().all(serde_json::Value::is_string) {
                 return Err(invalid_json_lookup_value(operator));
             }
             let type_path = bind_json_path(dialect, path, binds)?;
-            let Value::Json(keys_value) = value else {
-                unreachable!("key list was checked above")
-            };
-            let keys_json = serde_json::to_string(keys_value)
+            let keys_json = serde_json::to_string(value)
                 .map_err(|error| Error::Query(format!("could not serialize JSON keys: {error}")))?;
             if operator == JsonOperator::HasAnyKeys {
                 let each_path = bind_json_path(dialect, path, binds)?;
-                let keys_placeholder = bind_value(dialect, binds, Value::String(keys_json))?;
+                let keys_placeholder = bind_string(dialect, binds, keys_json);
                 Ok(format!(
                     "json_type({column}, {type_path}) = 'object' AND EXISTS (SELECT 1 FROM json_each({column}, {each_path}) AS json_entry JOIN json_each({keys_placeholder}) AS json_key ON json_entry.key = json_key.value)"
                 ))
             } else {
-                let keys_placeholder = bind_value(dialect, binds, Value::String(keys_json))?;
+                let keys_placeholder = bind_string(dialect, binds, keys_json);
                 let each_path = bind_json_path(dialect, path, binds)?;
                 Ok(format!(
                     "json_type({column}, {type_path}) = 'object' AND NOT EXISTS (SELECT 1 FROM json_each({keys_placeholder}) AS json_key WHERE NOT EXISTS (SELECT 1 FROM json_each({column}, {each_path}) AS json_entry WHERE json_entry.key = json_key.value))"
@@ -302,7 +639,7 @@ pub(crate) fn render_sqlite_json_lookup(
             }
         }
         JsonOperator::Gt | JsonOperator::Gte | JsonOperator::Lt | JsonOperator::Lte => {
-            let Value::Json(serde_json::Value::Number(_)) = value else {
+            let serde_json::Value::Number(_) = value else {
                 return Err(invalid_json_lookup_value(operator));
             };
             let type_path = bind_json_path(dialect, path, binds)?;
@@ -311,7 +648,7 @@ pub(crate) fn render_sqlite_json_lookup(
                 serde_json::to_string(json_lookup_value(value, operator)?).map_err(|error| {
                     Error::Query(format!("could not serialize JSON number: {error}"))
                 })?;
-            let number_placeholder = bind_value(dialect, binds, Value::String(value_json))?;
+            let number_placeholder = bind_string(dialect, binds, value_json);
             let operator_sql = json_operator_sql(operator)?;
             Ok(format!(
                 "json_type({column}, {type_path}) IN ('integer', 'real') AND json_extract({column}, {value_path}) {operator_sql} json_extract({number_placeholder}, '$')"
@@ -321,7 +658,7 @@ pub(crate) fn render_sqlite_json_lookup(
         | JsonOperator::StartsWith
         | JsonOperator::EndsWith
         | JsonOperator::StringContains => {
-            let Value::String(input) = value else {
+            let serde_json::Value::String(input) = value else {
                 return Err(invalid_json_lookup_value(operator));
             };
             let type_path = bind_json_path(dialect, path, binds)?;
@@ -335,29 +672,25 @@ pub(crate) fn render_sqlite_json_lookup(
             };
             let predicate = match operator {
                 JsonOperator::Like => {
-                    let placeholder = bind_value(dialect, binds, Value::String(input.clone()))?;
+                    let placeholder = bind_string(dialect, binds, input.clone());
                     format!("{expression} LIKE {placeholder} ESCAPE '\\'")
                 }
                 JsonOperator::StartsWith => {
-                    let length_placeholder =
-                        bind_value(dialect, binds, Value::String(input.clone()))?;
-                    let value_placeholder =
-                        bind_value(dialect, binds, Value::String(input.clone()))?;
+                    let length_placeholder = bind_string(dialect, binds, input.clone());
+                    let value_placeholder = bind_string(dialect, binds, input.clone());
                     format!(
                         "substr({expression}, 1, length({length_placeholder})) = {value_placeholder}"
                     )
                 }
                 JsonOperator::EndsWith => {
-                    let length_placeholder =
-                        bind_value(dialect, binds, Value::String(input.clone()))?;
-                    let value_placeholder =
-                        bind_value(dialect, binds, Value::String(input.clone()))?;
+                    let length_placeholder = bind_string(dialect, binds, input.clone());
+                    let value_placeholder = bind_string(dialect, binds, input.clone());
                     format!(
                         "substr({expression}, length({second_expression}) - length({length_placeholder}) + 1) = {value_placeholder}"
                     )
                 }
                 JsonOperator::StringContains => {
-                    let placeholder = bind_value(dialect, binds, Value::String(input.clone()))?;
+                    let placeholder = bind_string(dialect, binds, input.clone());
                     format!("instr({expression}, {placeholder}) > 0")
                 }
                 _ => unreachable!(),
@@ -372,22 +705,21 @@ pub(crate) fn render_sqlite_json_lookup(
     }
 }
 
-pub(crate) fn render_postgres_json_lookup(
+pub(crate) fn render_postgres_json_lookup<DB: OrmDatabase>(
     dialect: &dyn Dialect,
     column: &str,
     path: &[&str],
     operator: JsonOperator,
-    value: &Value,
-    binds: &mut Vec<Value>,
-) -> Result<String> {
+    value: &serde_json::Value,
+    binds: &mut Vec<BindValue<DB>>,
+) -> Result<String>
+where
+    DB::SqlxArguments: sqlx::Arguments<Database = DB>,
+{
     let column = dialect.quote_identifier(column)?;
     let mut path_placeholders = Vec::with_capacity(path.len());
     for segment in path {
-        path_placeholders.push(bind_value(
-            dialect,
-            binds,
-            Value::String((*segment).to_owned()),
-        )?);
+        path_placeholders.push(bind_string(dialect, binds, (*segment).to_owned()));
     }
     let expression = if path_placeholders.is_empty() {
         format!("{column}::JSONB")
@@ -400,10 +732,7 @@ pub(crate) fn render_postgres_json_lookup(
 
     let operator_sql = match operator {
         JsonOperator::Eq | JsonOperator::Ne | JsonOperator::Contains => {
-            let Value::Json(_) = value else {
-                return Err(invalid_json_lookup_value(operator));
-            };
-            let placeholder = bind_value(dialect, binds, value.clone())?;
+            let placeholder = bind_json(dialect, binds, value.clone());
             let sql_operator = match operator {
                 JsonOperator::Eq => "=",
                 JsonOperator::Ne => "<>",
@@ -417,22 +746,22 @@ pub(crate) fn render_postgres_json_lookup(
             }
         }
         JsonOperator::HasKey => {
-            let Value::String(_) = value else {
+            let serde_json::Value::String(_) = value else {
                 return Err(invalid_json_lookup_value(operator));
             };
-            let placeholder = bind_value(dialect, binds, value.clone())?;
+            let placeholder = bind_string(dialect, binds, value.as_str().unwrap().to_owned());
             format!(
                 "jsonb_typeof({expression}) = 'object' AND jsonb_exists({expression}, {placeholder})"
             )
         }
         JsonOperator::HasAnyKeys | JsonOperator::HasAllKeys => {
-            let Value::Json(serde_json::Value::Array(keys)) = value else {
+            let serde_json::Value::Array(keys) = value else {
                 return Err(invalid_json_lookup_value(operator));
             };
             if !keys.iter().all(serde_json::Value::is_string) {
                 return Err(invalid_json_lookup_value(operator));
             }
-            let placeholder = bind_value(dialect, binds, value.clone())?;
+            let placeholder = bind_json(dialect, binds, value.clone());
             if operator == JsonOperator::HasAnyKeys {
                 format!(
                     "jsonb_typeof({expression}) = 'object' AND jsonb_exists_any({expression}, ARRAY(SELECT jsonb_array_elements_text({placeholder})))"
@@ -444,10 +773,10 @@ pub(crate) fn render_postgres_json_lookup(
             }
         }
         JsonOperator::Gt | JsonOperator::Gte | JsonOperator::Lt | JsonOperator::Lte => {
-            let Value::Json(serde_json::Value::Number(_)) = value else {
+            let serde_json::Value::Number(_) = value else {
                 return Err(invalid_json_lookup_value(operator));
             };
-            let placeholder = bind_value(dialect, binds, value.clone())?;
+            let placeholder = bind_json(dialect, binds, value.clone());
             format!(
                 "jsonb_typeof({expression}) = 'number' AND {expression} {} {placeholder}",
                 json_operator_sql(operator)?
@@ -457,11 +786,11 @@ pub(crate) fn render_postgres_json_lookup(
         | JsonOperator::StartsWith
         | JsonOperator::EndsWith
         | JsonOperator::StringContains => {
-            let Value::String(input) = value else {
+            let serde_json::Value::String(input) = value else {
                 return Err(invalid_json_lookup_value(operator));
             };
             let text_expression = format!("({expression} #>> '{{}}')");
-            let placeholder = bind_value(dialect, binds, Value::String(input.clone()))?;
+            let placeholder = bind_string(dialect, binds, input.clone());
             let predicate = match operator {
                 JsonOperator::Like => {
                     format!("{text_expression} LIKE {placeholder} ESCAPE '\\'")
@@ -483,15 +812,38 @@ pub(crate) fn render_postgres_json_lookup(
     Ok(operator_sql)
 }
 
-fn sqlite_json_tree_predicate(
+pub(crate) fn render_json_lookup<DB: OrmDatabase>(
+    dialect: &dyn Dialect,
+    column: &str,
+    path: &[&str],
+    operator: JsonOperator,
+    value: &serde_json::Value,
+    binds: &mut Vec<BindValue<DB>>,
+) -> Result<String>
+where
+    DB::SqlxArguments: sqlx::Arguments<Database = DB>,
+{
+    match dialect.name() {
+        "sqlite" => render_sqlite_json_lookup(dialect, column, path, operator, value, binds),
+        "postgres" => render_postgres_json_lookup(dialect, column, path, operator, value, binds),
+        driver => Err(Error::Query(format!(
+            "JSON path queries are not supported by the `{driver}` dialect"
+        ))),
+    }
+}
+
+fn sqlite_json_tree_predicate<DB: OrmDatabase>(
     dialect: &dyn Dialect,
     column: &str,
     path: &[&str],
     candidate: &serde_json::Value,
     exact: bool,
     negate: bool,
-    binds: &mut Vec<Value>,
-) -> Result<String> {
+    binds: &mut Vec<BindValue<DB>>,
+) -> Result<String>
+where
+    DB::SqlxArguments: sqlx::Arguments<Database = DB>,
+{
     let type_path = if negate {
         Some(bind_json_path(dialect, path, binds)?)
     } else {
@@ -500,7 +852,7 @@ fn sqlite_json_tree_predicate(
     let path_placeholder = bind_json_path(dialect, path, binds)?;
     let candidate = serde_json::to_string(candidate)
         .map_err(|error| Error::Query(format!("could not serialize JSON lookup value: {error}")))?;
-    let candidate_placeholder = bind_value(dialect, binds, Value::String(candidate))?;
+    let candidate_placeholder = bind_string(dialect, binds, candidate);
     let relation = if exact {
         "expected_child.key = source_child.key"
     } else {
@@ -586,25 +938,54 @@ fn sqlite_node_comparison(expected: &str, source: &str) -> String {
     )
 }
 
-fn bind_json_path(dialect: &dyn Dialect, path: &[&str], binds: &mut Vec<Value>) -> Result<String> {
+fn bind_json_path<DB: OrmDatabase>(
+    dialect: &dyn Dialect,
+    path: &[&str],
+    binds: &mut Vec<BindValue<DB>>,
+) -> Result<String>
+where
+    DB::SqlxArguments: sqlx::Arguments<Database = DB>,
+{
     let json_path = if path.is_empty() {
         "$".to_owned()
     } else {
         format!("$.{}", path.join("."))
     };
-    bind_value(dialect, binds, Value::String(json_path))
+    Ok(bind_string(dialect, binds, json_path))
 }
 
-fn bind_value(dialect: &dyn Dialect, binds: &mut Vec<Value>, value: Value) -> Result<String> {
-    binds.push(value);
-    dialect.placeholder_for_value(binds.len(), binds.last().expect("value was just pushed"))
+fn bind_string<DB: OrmDatabase>(
+    dialect: &dyn Dialect,
+    binds: &mut Vec<BindValue<DB>>,
+    value: String,
+) -> String
+where
+    DB::SqlxArguments: sqlx::Arguments<Database = DB>,
+{
+    binds.push(DB::string_parameter(value));
+    binds
+        .last()
+        .expect("value was just pushed")
+        .placeholder(dialect, binds.len())
 }
 
-fn json_lookup_value(value: &Value, operator: JsonOperator) -> Result<&serde_json::Value> {
-    match value {
-        Value::Json(value) => Ok(value),
-        _ => Err(invalid_json_lookup_value(operator)),
-    }
+fn bind_json<DB: OrmDatabase>(
+    dialect: &dyn Dialect,
+    binds: &mut Vec<BindValue<DB>>,
+    value: serde_json::Value,
+) -> String
+where
+    DB::SqlxArguments: sqlx::Arguments<Database = DB>,
+{
+    binds.push(DB::json_parameter(value));
+    binds
+        .last()
+        .expect("value was just pushed")
+        .placeholder(dialect, binds.len())
+}
+
+fn json_lookup_value(value: &serde_json::Value, _: JsonOperator) -> Result<&serde_json::Value> {
+    Ok(value)
 }
 
 fn invalid_json_lookup_value(operator: JsonOperator) -> Error {
@@ -625,35 +1006,90 @@ fn json_operator_sql(operator: JsonOperator) -> Result<&'static str> {
     }
 }
 
-pub struct SelectBuilder<'a> {
+pub struct SelectBuilder<'a, DB: OrmDatabase = DefaultDatabase> {
     dialect: &'a dyn Dialect,
     table: String,
     columns: Vec<String>,
     default_columns: Vec<String>,
-    json_columns: Vec<String>,
-    conditions: Vec<Condition>,
-    order: Vec<(String, SortDirection)>,
+    count_all: bool,
+    joins: Vec<JoinClause>,
+    conditions: Vec<Condition<DB>>,
+    marker: std::marker::PhantomData<fn() -> DB>,
+    order: Vec<OrderClause>,
     limit: Option<u64>,
     offset: Option<u64>,
+    for_update: bool,
 }
 
-impl<'a> SelectBuilder<'a> {
+#[derive(Clone, Copy)]
+enum JoinKind {
+    Inner,
+    Left,
+    Right,
+}
+
+struct JoinClause {
+    kind: JoinKind,
+    table: String,
+    left: String,
+    right: String,
+}
+
+enum OrderClause {
+    Column(String, SortDirection),
+    OneFirst(String),
+}
+
+impl<'a, DB: OrmDatabase> SelectBuilder<'a, DB>
+where
+    DB::SqlxArguments: sqlx::Arguments<Database = DB>,
+{
     pub fn from(dialect: &'a dyn Dialect, table: &str) -> Self {
         Self {
             dialect,
             table: table.to_owned(),
             columns: Vec::new(),
             default_columns: Vec::new(),
-            json_columns: Vec::new(),
+            count_all: false,
+            joins: Vec::new(),
             conditions: Vec::new(),
+            marker: std::marker::PhantomData,
             order: Vec::new(),
             limit: None,
             offset: None,
+            for_update: false,
         }
     }
 
-    pub fn select(mut self, column: &str) -> Self {
-        self.columns.push(column.to_owned());
+    pub fn select(mut self, column: Field) -> Self {
+        self.columns.push(column.name().to_owned());
+        self
+    }
+
+    pub fn select_count(mut self) -> Self {
+        self.count_all = true;
+        self
+    }
+
+    pub fn join(self, table: &str, left: &str, right: &str) -> Self {
+        self.add_join(JoinKind::Inner, table, left, right)
+    }
+
+    pub fn left_join(self, table: &str, left: &str, right: &str) -> Self {
+        self.add_join(JoinKind::Left, table, left, right)
+    }
+
+    pub fn right_join(self, table: &str, left: &str, right: &str) -> Self {
+        self.add_join(JoinKind::Right, table, left, right)
+    }
+
+    fn add_join(mut self, kind: JoinKind, table: &str, left: &str, right: &str) -> Self {
+        self.joins.push(JoinClause {
+            kind,
+            table: table.to_owned(),
+            left: left.to_owned(),
+            right: right.to_owned(),
+        });
         self
     }
 
@@ -662,27 +1098,30 @@ impl<'a> SelectBuilder<'a> {
             .iter()
             .map(|field| field.column_name.to_owned())
             .collect();
-        self.json_columns = fields
-            .iter()
-            .filter(|field| field.field_type == crate::FieldType::Json)
-            .map(|field| field.column_name.to_owned())
-            .collect();
         self
     }
 
-    pub fn filter(mut self, condition: Condition) -> Self {
+    pub fn filter(mut self, condition: Condition<DB>) -> Self {
         self.conditions.push(condition);
         self
     }
 
     pub fn order_by(mut self, order: OrderBy) -> Self {
-        self.order
-            .push((order.field().name().to_owned(), order.direction()));
+        self.order.push(OrderClause::Column(
+            order.field().name().to_owned(),
+            order.direction(),
+        ));
         self
     }
 
     pub fn order_by_name(mut self, column: &str, direction: SortDirection) -> Self {
-        self.order.push((column.to_owned(), direction));
+        self.order
+            .push(OrderClause::Column(column.to_owned(), direction));
+        self
+    }
+
+    pub fn order_by_one_first(mut self, column: &str) -> Self {
+        self.order.push(OrderClause::OneFirst(column.to_owned()));
         self
     }
 
@@ -696,27 +1135,40 @@ impl<'a> SelectBuilder<'a> {
         self
     }
 
-    pub fn build(self) -> Result<Statement> {
+    pub fn for_update(mut self) -> Self {
+        self.for_update = true;
+        self
+    }
+
+    pub fn build(self) -> Result<Statement<DB>> {
         let table = validate_identifier(self.dialect, &self.table)?;
-        let selected_columns = if self.columns.is_empty() {
+        if self.for_update && self.dialect.name() != "postgres" {
+            return Err(Error::Query(
+                "FOR UPDATE is not supported by this database dialect".to_owned(),
+            ));
+        }
+        if self.count_all && !self.columns.is_empty() {
+            return Err(Error::Query(
+                "count selection cannot be combined with column selections".to_owned(),
+            ));
+        }
+        let selected_columns: &[String] = if self.count_all {
+            &[]
+        } else if self.columns.is_empty() {
             &self.default_columns
         } else {
             &self.columns
         };
-        let columns = if selected_columns.is_empty() {
+        let columns = if self.count_all {
+            "COUNT(*)".to_owned()
+        } else if selected_columns.is_empty() {
             "*".to_owned()
         } else {
             selected_columns
                 .iter()
                 .map(|column| {
-                    let quoted = validate_identifier(self.dialect, column)?;
-                    if self.json_columns.iter().any(|json| json == column)
-                        && self.dialect.name() == "postgres"
-                    {
-                        Ok(format!("{quoted}::text AS {quoted}"))
-                    } else {
-                        Ok(quoted)
-                    }
+                    let quoted = validate_select_identifier(self.dialect, column)?;
+                    Ok(quoted)
                 })
                 .collect::<Result<Vec<_>>>()?
                 .join(", ")
@@ -724,7 +1176,21 @@ impl<'a> SelectBuilder<'a> {
         let mut statement = Statement {
             sql: format!("SELECT {columns} FROM {table}"),
             binds: Vec::new(),
+            marker: std::marker::PhantomData,
         };
+        for join in self.joins {
+            let table = validate_qualified_identifier(self.dialect, &join.table)?;
+            let left = validate_qualified_identifier(self.dialect, &join.left)?;
+            let right = validate_qualified_identifier(self.dialect, &join.right)?;
+            let kind = match join.kind {
+                JoinKind::Inner => "INNER",
+                JoinKind::Left => "LEFT",
+                JoinKind::Right => "RIGHT",
+            };
+            statement
+                .sql
+                .push_str(&format!(" {kind} JOIN {table} ON {left} = {right}"));
+        }
         if !self.conditions.is_empty() {
             let conditions = self
                 .conditions
@@ -738,15 +1204,19 @@ impl<'a> SelectBuilder<'a> {
             let order = self
                 .order
                 .iter()
-                .map(|(column, direction)| {
-                    Ok(format!(
+                .map(|clause| match clause {
+                    OrderClause::Column(column, direction) => Ok(format!(
                         "{} {}",
-                        validate_identifier(self.dialect, column)?,
+                        validate_qualified_identifier(self.dialect, column)?,
                         match direction {
                             SortDirection::Asc => "ASC",
                             SortDirection::Desc => "DESC",
                         }
-                    ))
+                    )),
+                    OrderClause::OneFirst(column) => Ok(format!(
+                        "{} = 1 DESC",
+                        validate_qualified_identifier(self.dialect, column)?
+                    )),
                 })
                 .collect::<Result<Vec<_>>>()?;
             statement.sql.push_str(" ORDER BY ");
@@ -758,14 +1228,30 @@ impl<'a> SelectBuilder<'a> {
         if let Some(offset) = self.offset {
             statement.sql.push_str(&format!(" OFFSET {offset}"));
         }
+        if self.for_update {
+            statement.sql.push_str(" FOR UPDATE");
+        }
         Ok(statement)
     }
 }
 
-pub(crate) fn build_create_table(
+fn validate_select_identifier(dialect: &dyn Dialect, identifier: &str) -> Result<String> {
+    if identifier == "*" {
+        return Ok("*".to_owned());
+    }
+    if let Some(table) = identifier.strip_suffix(".*") {
+        return Ok(format!(
+            "{}.*",
+            validate_qualified_identifier(dialect, table)?
+        ));
+    }
+    validate_qualified_identifier(dialect, identifier)
+}
+
+pub(crate) fn build_create_table<DB: OrmDatabase>(
     dialect: &dyn Dialect,
     model: &crate::ModelInfo,
-) -> Result<Statement> {
+) -> Result<Statement<DB>> {
     let table = validate_identifier(dialect, model.table_name)?;
     let columns = model
         .fields
@@ -778,6 +1264,92 @@ pub(crate) fn build_create_table(
             columns.join(", ")
         ),
         binds: Vec::new(),
+        marker: std::marker::PhantomData,
+    })
+}
+
+pub(crate) fn build_create_index<DB: OrmDatabase>(
+    dialect: &dyn Dialect,
+    index: &crate::IndexDefinition,
+) -> Result<Statement<DB>> {
+    if index.columns.is_empty() {
+        return Err(Error::Query(format!(
+            "index `{}` must contain at least one column",
+            index.name
+        )));
+    }
+    let columns = index
+        .columns
+        .iter()
+        .map(|column| {
+            let mut definition = validate_identifier(dialect, &column.name)?;
+            if let Some(operator_class) = &column.operator_class {
+                if dialect.name() != "postgres" {
+                    return Err(Error::Query(
+                        "index operator classes are only supported by PostgreSQL".to_owned(),
+                    ));
+                }
+                definition.push(' ');
+                definition.push_str(&validate_identifier(dialect, operator_class)?);
+            }
+            if column.descending {
+                definition.push_str(" DESC");
+            }
+            Ok(definition)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let predicates = index
+        .predicates
+        .iter()
+        .map(|predicate| match predicate {
+            crate::IndexPredicate::IsNull(column) => {
+                Ok(format!("{} IS NULL", validate_identifier(dialect, column)?))
+            }
+            crate::IndexPredicate::IsNotNull(column) => Ok(format!(
+                "{} IS NOT NULL",
+                validate_identifier(dialect, column)?
+            )),
+            crate::IndexPredicate::IsTrue(column) => Ok(format!(
+                "{} = {}",
+                validate_identifier(dialect, column)?,
+                dialect.boolean_default(true)
+            )),
+            crate::IndexPredicate::IsFalse(column) => Ok(format!(
+                "{} = {}",
+                validate_identifier(dialect, column)?,
+                dialect.boolean_default(false)
+            )),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if dialect.name() == "mysql" && !predicates.is_empty() {
+        return Err(Error::Query(
+            "partial indexes are not supported by MySQL".to_owned(),
+        ));
+    }
+    let unique = if index.unique { " UNIQUE" } else { "" };
+    let mut sql = if dialect.name() == "mysql" {
+        format!(
+            "CREATE{unique} INDEX {} ON {} ({})",
+            validate_identifier(dialect, &index.name)?,
+            validate_identifier(dialect, &index.table_name)?,
+            columns.join(", ")
+        )
+    } else {
+        format!(
+            "CREATE{unique} INDEX IF NOT EXISTS {} ON {} ({})",
+            validate_identifier(dialect, &index.name)?,
+            validate_identifier(dialect, &index.table_name)?,
+            columns.join(", ")
+        )
+    };
+    if !predicates.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&predicates.join(" AND "));
+    }
+    Ok(Statement {
+        sql,
+        binds: Vec::new(),
+        marker: std::marker::PhantomData,
     })
 }
 
@@ -785,17 +1357,61 @@ pub(crate) fn build_column_definition(
     dialect: &dyn Dialect,
     field: &crate::FieldInfo,
 ) -> Result<String> {
+    if dialect.name() == "mysql" && field.text && field.unique {
+        return Err(Error::Query(
+            "MySQL TEXT columns cannot use the inline UNIQUE constraint; use VARCHAR(length), a hash column, or a prefix index".to_owned(),
+        ));
+    }
+    if dialect.name() == "mysql" && field.text && field.primary_key {
+        return Err(Error::Query(
+            "MySQL TEXT columns cannot be primary keys".to_owned(),
+        ));
+    }
     let name = validate_identifier(dialect, field.column_name)?;
     let mut definition = if field.auto_increment && field.primary_key {
         format!("{name} {}", dialect.auto_increment_primary_key())
     } else {
         format!("{name} {}", dialect.column_type_for_field(field)?)
     };
+    if let Some(source) = field.generated_lowercase_of {
+        definition.push_str(" GENERATED ALWAYS AS (lower(");
+        definition.push_str(&validate_identifier(dialect, source)?);
+        definition.push_str(")) STORED");
+    }
     if field.primary_key && !field.auto_increment {
         definition.push_str(" PRIMARY KEY");
     }
     if field.unique {
         definition.push_str(" UNIQUE");
+    }
+    if field.auto_create || field.auto_update {
+        definition.push_str(" DEFAULT (");
+        definition.push_str(dialect.current_value(field.field_type));
+        definition.push(')');
+    } else if let Some(default) = field.default {
+        definition.push_str(" DEFAULT ");
+        match default {
+            crate::FieldDefault::Bool(value) => {
+                definition.push_str(dialect.boolean_default(value));
+            }
+            crate::FieldDefault::Integer(value) => {
+                definition.push_str(&value.to_string());
+            }
+            crate::FieldDefault::String(value) => {
+                definition.push('\'');
+                definition.push_str(&value.replace('\'', "''"));
+                definition.push('\'');
+            }
+            crate::FieldDefault::Json(value) => {
+                definition.push('\'');
+                definition.push_str(&value.replace('\'', "''"));
+                definition.push('\'');
+                if dialect.name() == "postgres" {
+                    definition.push_str("::JSONB");
+                }
+            }
+            crate::FieldDefault::Uuid => definition.push_str(dialect.uuid_default()),
+        }
     }
     if !field.nullable && !field.primary_key {
         definition.push_str(" NOT NULL");
@@ -803,18 +1419,17 @@ pub(crate) fn build_column_definition(
     Ok(definition)
 }
 
-pub(crate) fn insert_statement(
+pub(crate) fn insert_statement<DB: OrmDatabase>(
     dialect: &dyn Dialect,
     model: &crate::ModelInfo,
-    values: &[(&'static str, Value)],
-) -> Result<Statement> {
+    values: &[(&'static str, BindValue<DB>)],
+    primary_key_is_none: bool,
+) -> Result<Statement<DB>> {
     let fields = model
         .fields
         .iter()
-        .filter(|field| {
-            !(field.auto_increment
-                && matches!(field_value(field.rust_name, values), Some(Value::Null(_))))
-        })
+        .filter(|field| !(field.auto_increment && field.primary_key && primary_key_is_none))
+        .filter(|field| field.generated_lowercase_of.is_none())
         .filter(|field| {
             field.auto_create || field.auto_update || field_value(field.rust_name, values).is_some()
         })
@@ -838,7 +1453,10 @@ pub(crate) fn insert_statement(
                 let value = field_value(field.rust_name, values)
                     .expect("non-generated insert fields have a value");
                 binds.push(value.clone());
-                dialect.placeholder_for_value(binds.len(), value)
+                Ok(binds
+                    .last()
+                    .expect("value was just pushed")
+                    .placeholder(dialect, binds.len()))
             }
         })
         .collect::<Result<Vec<_>>>()?;
@@ -853,27 +1471,37 @@ pub(crate) fn insert_statement(
             .fields
             .iter()
             .any(|field| field.auto_increment && field.primary_key)
+        && dialect.name() != "mysql"
     {
         sql.push_str(&format!(
             " RETURNING {}",
             validate_identifier(dialect, primary_key)?
         ));
     }
-    Ok(Statement { sql, binds })
+    Ok(Statement {
+        sql,
+        binds,
+        marker: std::marker::PhantomData,
+    })
 }
 
-pub(crate) fn update_statement(
+pub(crate) fn update_statement<DB: OrmDatabase>(
     dialect: &dyn Dialect,
     model: &crate::ModelInfo,
-    values: &[(&'static str, Value)],
-    id: Value,
+    values: &[(&'static str, BindValue<DB>)],
+    id: BindValue<DB>,
     expected_version: Option<i64>,
-) -> Result<Statement> {
+) -> Result<Statement<DB>> {
     let primary_key = model.primary_key.ok_or(Error::MissingPrimaryKey)?;
     let mut binds = Vec::new();
     let mut assignments = Vec::new();
     for field in model.fields {
-        if field.primary_key || field.auto_increment || field.soft_delete || field.version {
+        if field.primary_key
+            || field.auto_increment
+            || field.soft_delete
+            || field.version
+            || field.generated_lowercase_of.is_some()
+        {
             continue;
         }
         if field.auto_update {
@@ -889,10 +1517,14 @@ pub(crate) fn update_statement(
         }
         if let Some(value) = field_value(field.rust_name, values) {
             binds.push(value.clone());
+            let placeholder = binds
+                .last()
+                .expect("value was just pushed")
+                .placeholder(dialect, binds.len());
             assignments.push(format!(
                 "{} = {}",
                 validate_identifier(dialect, field.column_name)?,
-                dialect.placeholder_for_value(binds.len(), value)?
+                placeholder
             ));
         }
     }
@@ -914,17 +1546,25 @@ pub(crate) fn update_statement(
         ));
     }
     binds.push(id);
+    let placeholder = binds
+        .last()
+        .expect("id was just pushed")
+        .placeholder(dialect, binds.len());
     let mut where_clause = format!(
         "{} = {}",
         validate_identifier(dialect, primary_key)?,
-        dialect.placeholder(binds.len())
+        placeholder
     );
     if let (Some(version_column), Some(expected)) = (model.version_field, expected_version) {
-        binds.push(Value::I64(expected));
+        binds.push(DB::i64_parameter(expected));
+        let placeholder = binds
+            .last()
+            .expect("version was just pushed")
+            .placeholder(dialect, binds.len());
         where_clause.push_str(&format!(
             " AND {} = {}",
             validate_identifier(dialect, version_column)?,
-            dialect.placeholder(binds.len())
+            placeholder
         ));
     }
     if let Some(soft_delete) = model.soft_delete_field {
@@ -940,38 +1580,80 @@ pub(crate) fn update_statement(
             assignments.join(", ")
         ),
         binds,
+        marker: std::marker::PhantomData,
     })
 }
 
-pub(crate) fn delete_statement(
+pub(crate) fn delete_statement<DB: OrmDatabase>(
     dialect: &dyn Dialect,
     model: &crate::ModelInfo,
-    id: Value,
+    id: BindValue<DB>,
     version: Option<i64>,
-) -> Result<Statement> {
+) -> Result<Statement<DB>> {
+    delete_statement_with(dialect, model, id, None, version)
+}
+
+pub(crate) fn delete_statement_with<DB: OrmDatabase>(
+    dialect: &dyn Dialect,
+    model: &crate::ModelInfo,
+    id: BindValue<DB>,
+    soft_delete_value: Option<BindValue<DB>>,
+    version: Option<i64>,
+) -> Result<Statement<DB>> {
     let primary_key = model.primary_key.ok_or(Error::MissingPrimaryKey)?;
-    let mut binds = vec![id];
-    let mut where_clause = format!(
-        "{} = {}",
-        validate_identifier(dialect, primary_key)?,
-        dialect.placeholder(1)
-    );
-    if let Some(version_column) = model.version_field
-        && let Some(expected) = version
-    {
-        binds.push(Value::I64(expected));
-        where_clause.push_str(&format!(
-            " AND {} = {}",
-            validate_identifier(dialect, version_column)?,
-            dialect.placeholder(2)
+    if model.soft_delete_field.is_none() && soft_delete_value.is_some() {
+        return Err(Error::Query(
+            "delete_with requires a model with a soft-delete field".to_owned(),
         ));
     }
-    let sql = if let Some(soft_delete) = model.soft_delete_field {
+    let mut binds = Vec::new();
+    let soft_delete_assignment = if let Some(soft_delete) = model.soft_delete_field {
         let soft_delete_field = model
             .fields
             .iter()
             .find(|field| field.column_name == soft_delete)
             .ok_or_else(|| Error::Query("soft-delete field metadata is invalid".to_owned()))?;
+        let value = match soft_delete_value {
+            Some(value) => {
+                binds.push(value);
+                binds
+                    .last()
+                    .expect("soft-delete value was just pushed")
+                    .placeholder(dialect, binds.len())
+            }
+            None => dialect
+                .current_value(soft_delete_field.field_type)
+                .to_owned(),
+        };
+        Some((dialect.quote_identifier(soft_delete)?, value))
+    } else {
+        None
+    };
+    binds.push(id);
+    let placeholder = binds
+        .last()
+        .expect("primary-key value was just pushed")
+        .placeholder(dialect, binds.len());
+    let mut where_clause = format!(
+        "{} = {}",
+        validate_identifier(dialect, primary_key)?,
+        placeholder
+    );
+    if let Some(version_column) = model.version_field
+        && let Some(expected) = version
+    {
+        binds.push(DB::i64_parameter(expected));
+        let placeholder = binds
+            .last()
+            .expect("version was just pushed")
+            .placeholder(dialect, binds.len());
+        where_clause.push_str(&format!(
+            " AND {} = {}",
+            validate_identifier(dialect, version_column)?,
+            placeholder
+        ));
+    }
+    let sql = if let Some((soft_delete, value)) = soft_delete_assignment {
         let version_assignment = model
             .version_field
             .map(|column| {
@@ -981,11 +1663,8 @@ pub(crate) fn delete_statement(
             .transpose()?
             .unwrap_or_default();
         format!(
-            "UPDATE {} SET {} = {}{version_assignment} WHERE {where_clause} AND {} IS NULL",
+            "UPDATE {} SET {soft_delete} = {value}{version_assignment} WHERE {where_clause} AND {soft_delete} IS NULL",
             validate_identifier(dialect, model.table_name)?,
-            validate_identifier(dialect, soft_delete)?,
-            dialect.current_value(soft_delete_field.field_type),
-            validate_identifier(dialect, soft_delete)?
         )
     } else {
         format!(
@@ -993,10 +1672,17 @@ pub(crate) fn delete_statement(
             validate_identifier(dialect, model.table_name)?
         )
     };
-    Ok(Statement { sql, binds })
+    Ok(Statement {
+        sql,
+        binds,
+        marker: std::marker::PhantomData,
+    })
 }
 
-fn field_value<'a>(name: &str, values: &'a [(&'static str, Value)]) -> Option<&'a Value> {
+fn field_value<'a, DB: OrmDatabase>(
+    name: &str,
+    values: &'a [(&'static str, BindValue<DB>)],
+) -> Option<&'a BindValue<DB>> {
     values
         .iter()
         .find_map(|(field, value)| (*field == name).then_some(value))
