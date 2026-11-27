@@ -82,6 +82,25 @@ struct TypedQueryModel {
 }
 
 #[derive(Debug, FromRow, Model)]
+#[orm(
+    table = "schema_index_models",
+    index(owner_id, slug),
+    unique,
+    index(owner_id, external_ref)
+)]
+struct SchemaIndexModel {
+    #[orm(primary_key)]
+    id: i64,
+    #[orm(column = "owner_key")]
+    owner_id: String,
+    slug: String,
+    #[orm(index)]
+    email: String,
+    #[orm(unique)]
+    external_ref: String,
+}
+
+#[derive(Debug, FromRow, Model)]
 #[orm(table = "find_by_users", find_by(name, tenant_id))]
 struct FindByUser {
     #[orm(primary_key, auto_increment)]
@@ -408,6 +427,49 @@ async fn exports_registered_schema_and_creates_model_tables()
     assert_eq!(
         serde_json::from_str::<afastorm::SchemaSnapshot>(&serde_json::to_string(&snapshot)?)?,
         snapshot
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn derives_model_and_field_indexes_from_orm_attributes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let orm = Orm::<sqlx::Sqlite>::connect_lazy("sqlite::memory:")?
+        .with_models(ModelRegistry::new().register::<SchemaIndexModel>());
+    let snapshot = orm.schema_snapshot()?;
+
+    assert_eq!(snapshot.indexes.len(), 3);
+    assert_eq!(
+        snapshot.indexes[0].name,
+        "uq_schema_index_models_owner_key_slug"
+    );
+    assert!(
+        snapshot.indexes[0]
+            .create_sql
+            .contains("CREATE UNIQUE INDEX")
+    );
+    assert!(
+        snapshot.indexes[0]
+            .create_sql
+            .contains("\"owner_key\", \"slug\"")
+    );
+    assert_eq!(
+        snapshot.indexes[1].name,
+        "idx_schema_index_models_owner_key_external_ref"
+    );
+    assert!(snapshot.indexes[1].create_sql.contains("CREATE INDEX"));
+    assert!(
+        snapshot.indexes[1]
+            .create_sql
+            .contains("\"owner_key\", \"external_ref\"")
+    );
+    assert_eq!(snapshot.indexes[2].name, "idx_schema_index_models_email");
+    assert!(snapshot.indexes[2].create_sql.contains("CREATE INDEX"));
+    assert!(
+        snapshot.models[0]
+            .fields
+            .iter()
+            .any(|field| field.column_name == "external_ref" && field.unique)
     );
     Ok(())
 }

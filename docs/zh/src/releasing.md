@@ -6,7 +6,7 @@
    `afastorm-derive/Cargo.toml` 的版本和主 crate 对 `afastorm-derive` 的依赖要求。
 2. 更新 `CHANGELOG.md` 并运行 CI 检查。
 3. 在仓库 Actions secrets 中配置 crates.io 发布令牌 `CARGO_REGISTRY_TOKEN`。
-4. 创建并推送符合 `v<version>` 格式的 tag，例如 `v0.0.2`。
+4. 创建并推送符合 `v<version>` 格式的 tag，例如 `v0.0.3`。
 
 发布 workflow 会校验 tag 与主 crate 版本一致；若该版本尚未发布，则先发布 derive 依赖，再发布
 `afastorm`。文档 workflow 会构建中英文 mdBook 并部署到 GitHub Pages。

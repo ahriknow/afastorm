@@ -55,13 +55,13 @@ custom-field cases.
 Default SQLite application with migrations:
 
 ```toml
-afastorm = { version = "0.0.2", features = ["migrate"] }
+afastorm = { version = "0.0.3", features = ["migrate"] }
 ```
 
 PostgreSQL application with derive support, migrations, UUID, and chrono types:
 
 ```toml
-afastorm = { version = "0.0.2", default-features = false, features = [
+afastorm = { version = "0.0.3", default-features = false, features = [
     "derive", "postgres", "migrate", "uuid", "chrono"
 ] }
 ```
@@ -69,7 +69,7 @@ afastorm = { version = "0.0.2", default-features = false, features = [
 MySQL application with migrations:
 
 ```toml
-afastorm = { version = "0.0.2", default-features = false, features = [
+afastorm = { version = "0.0.3", default-features = false, features = [
     "derive", "mysql", "migrate"
 ] }
 ```
@@ -77,7 +77,7 @@ afastorm = { version = "0.0.2", default-features = false, features = [
 PostgreSQL application using Decimal and JSON:
 
 ```toml
-afastorm = { version = "0.0.2", default-features = false, features = [
+afastorm = { version = "0.0.3", default-features = false, features = [
     "derive", "postgres", "rust_decimal"
 ] }
 ```

@@ -9,7 +9,7 @@ required-features = ["migrate"]
 
 [package]
 name = "afastorm"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 rust-version = "1.94"
 authors = ["ahriknow <ahriknow@ahriknow.com>"]
@@ -45,7 +45,7 @@ mac_address = ["dep:mac_address", "sqlx/mac_address", "postgres"]
 bit-vec = ["dep:bit-vec", "sqlx/bit-vec", "postgres"]
 
 [dependencies]
-afastorm-derive = { version = "0.0.2", path = "afastorm-derive", optional = true }
+afastorm-derive = { version = "0.0.3", path = "afastorm-derive", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "macros", "json"], optional = false }

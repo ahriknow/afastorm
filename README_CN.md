@@ -35,7 +35,7 @@ afastorm 不依赖 AFaster，也不包含 HTTP 管理端元数据或页面逻辑
 
 ```toml
 [dependencies]
-afastorm = { version = "0.0.2", features = ["migrate"] }
+afastorm = { version = "0.0.3", features = ["migrate"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde_json = "1"
 ```
@@ -43,7 +43,7 @@ serde_json = "1"
 使用 PostgreSQL 时关闭默认 feature 并选择数据库驱动：
 
 ```toml
-afastorm = { version = "0.0.2", default-features = false, features = [
+afastorm = { version = "0.0.3", default-features = false, features = [
     "derive", "postgres", "migrate"
 ] }
 ```
@@ -51,7 +51,7 @@ afastorm = { version = "0.0.2", default-features = false, features = [
 使用 MySQL：
 
 ```toml
-afastorm = { version = "0.0.2", default-features = false, features = [
+afastorm = { version = "0.0.3", default-features = false, features = [
     "derive", "mysql", "migrate"
 ] }
 ```

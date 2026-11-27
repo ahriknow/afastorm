@@ -193,8 +193,16 @@ pub struct ModelInfo {
     pub ignore_migration: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ModelIndexInfo {
+    pub name: &'static str,
+    pub columns: &'static [&'static str],
+    pub unique: bool,
+}
+
 pub trait ModelMetadata: Send + Sync + 'static {
     const INFO: ModelInfo;
+    const INDEXES: &'static [ModelIndexInfo] = &[];
 }
 
 pub trait Model<DB: crate::OrmDatabase>: ModelMetadata {

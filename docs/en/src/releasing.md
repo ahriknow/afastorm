@@ -7,7 +7,7 @@ The crate and its derive macro are published from this repository by GitHub Acti
    manifest.
 2. Update `CHANGELOG.md` and run the CI checks.
 3. Configure the repository Actions secret `CARGO_REGISTRY_TOKEN` with a crates.io publish token.
-4. Create and push a tag matching the `v<version>` pattern, such as `v0.0.2`.
+4. Create and push a tag matching the `v<version>` pattern, such as `v0.0.3`.
 
 The release workflow verifies the tag against the main crate version, publishes the derive
 dependency if that version is not already available, then publishes `afastorm`. The docs

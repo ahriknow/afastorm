@@ -36,6 +36,28 @@ Use `#[orm(length = 512)]` for `VARCHAR(512)` or `#[orm(text)]` for `TEXT`. Thes
 require a non-optional `String` field and cannot be combined. MySQL rejects inline `UNIQUE`
 constraints on `TEXT`; use a length-limited `VARCHAR`, hash column, or prefix index instead.
 
+## Index declarations
+
+Field-level `#[orm(index)]` creates a non-unique single-column index; `#[orm(unique)]` creates
+a single-column unique constraint/index. Model-level `#[orm(index(field_a, field_b))]` creates
+a composite non-unique index. Names in the attribute must be Rust struct fields; generated SQL
+uses their mapped database column names. Add `unique` after an index in the same model attribute
+to create a composite unique index:
+
+```rust,ignore
+#[derive(Debug, Model)]
+#[orm(table = "uploaded_assets", index(user_id, file_md5), unique)]
+struct UploadedAsset {
+    user_id: String,
+    file_md5: String,
+}
+```
+
+Index names are generated as `idx_<table>_<columns...>` or `uq_<table>_<columns...>`. Multiple
+model-level indexes are supported; `unique` modifies the immediately preceding `index(...)`.
+Field-level `index` accepts no arguments and cannot be combined with `unique`. Unknown or ignored
+fields and duplicate columns are compile-time errors.
+
 Add `ignore_migration` to a model-level `#[orm(...)]` attribute to exclude it from schema
 snapshots, generated schema statements, and `create_registered_tables`. The model remains
 registered and can still be used with its repository.

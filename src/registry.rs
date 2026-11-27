@@ -29,6 +29,16 @@ impl ModelRegistry {
                 type_id: TypeId::of::<M>(),
                 info: &M::INFO,
             });
+            for index in M::INDEXES {
+                let mut definition = IndexDefinition::new(index.name, M::INFO.table_name);
+                for column in index.columns {
+                    definition = definition.column(*column);
+                }
+                if index.unique {
+                    definition = definition.unique();
+                }
+                self.indexes.push(definition);
+            }
         }
         self
     }

@@ -18,7 +18,8 @@ pub use field::{
 };
 pub use model::{
     FieldDefault, FieldInfo, FieldType, IndexColumn, IndexDefinition, IndexPredicate, Model,
-    ModelInfo, ModelMetadata, SchemaField, SchemaIndex, SchemaModel, SchemaSnapshot,
+    ModelIndexInfo, ModelInfo, ModelMetadata, SchemaField, SchemaIndex, SchemaModel,
+    SchemaSnapshot,
 };
 pub use orm::{
     AppliedMigration, Migration, Orm, OrmTransaction, Repository, SqlQuery, TransactionQuery,

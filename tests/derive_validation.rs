@@ -6,6 +6,8 @@ fn rejects_invalid_field_finder_and_primary_key_options() {
     tests.compile_fail("tests/ui/field_find_by_rejects_value.rs");
     tests.compile_fail("tests/ui/model_find_by_requires_fields.rs");
     tests.compile_fail("tests/ui/model_find_by_rejects_unknown_field.rs");
+    tests.compile_fail("tests/ui/model_index_rejects_unknown_field.rs");
+    tests.compile_fail("tests/ui/field_index_rejects_arguments.rs");
     tests.compile_fail("tests/ui/field_find_json_is_rejected.rs");
     tests.compile_fail("tests/ui/model_find_json_requires_arguments.rs");
     tests.compile_fail("tests/ui/model_find_json_requires_json_field.rs");

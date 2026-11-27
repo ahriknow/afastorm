@@ -3,6 +3,12 @@
 Notable changes to afastorm are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.0.3] - 2026-11-27
+
+- Added model and field `#[orm(index)]` declarations with compile-time Rust field validation and
+  ORM-generated index metadata.
+- Added composite unique indexes through a model-level `unique` modifier.
+
 ## [0.0.2] - 2026-11-23
 
 - Added native SQLx MySQL support with `mysql` and `MysqlDialect`.

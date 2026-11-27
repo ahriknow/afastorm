@@ -38,7 +38,7 @@ SQLite is enabled by default. Add `migrate` to use the migration API and CLI:
 
 ```toml
 [dependencies]
-afastorm = { version = "0.0.2", features = ["migrate"] }
+afastorm = { version = "0.0.3", features = ["migrate"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde_json = "1"
 ```
@@ -46,7 +46,7 @@ serde_json = "1"
 For PostgreSQL, disable default features and select the driver:
 
 ```toml
-afastorm = { version = "0.0.2", default-features = false, features = [
+afastorm = { version = "0.0.3", default-features = false, features = [
     "derive", "postgres", "migrate"
 ] }
 ```
@@ -54,7 +54,7 @@ afastorm = { version = "0.0.2", default-features = false, features = [
 For MySQL:
 
 ```toml
-afastorm = { version = "0.0.2", default-features = false, features = [
+afastorm = { version = "0.0.3", default-features = false, features = [
     "derive", "mysql", "migrate"
 ] }
 ```

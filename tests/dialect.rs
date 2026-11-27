@@ -186,6 +186,47 @@ async fn mysql_unique_string_schema_uses_varchar() {
 
 #[cfg(all(feature = "mysql", feature = "derive"))]
 #[derive(afastorm::Model)]
+#[orm(table = "mysql_schema_indexes", index(owner_id, slug), unique)]
+struct MysqlSchemaIndex {
+    #[orm(primary_key)]
+    id: i64,
+    #[orm(column = "owner_key")]
+    owner_id: String,
+    slug: String,
+    #[orm(index)]
+    email: String,
+}
+
+#[cfg(all(feature = "mysql", feature = "derive"))]
+#[tokio::test]
+async fn mysql_generates_indexes_from_model_and_field_attributes() {
+    let orm =
+        afastorm::Orm::<sqlx::MySql>::connect_lazy("mysql://user:password@127.0.0.1:3306/database")
+            .unwrap()
+            .with_models(afastorm::ModelRegistry::new().register::<MysqlSchemaIndex>());
+    let snapshot = orm.schema_snapshot().unwrap();
+
+    assert_eq!(snapshot.indexes.len(), 2);
+    assert!(
+        snapshot.indexes[0]
+            .create_sql
+            .contains("CREATE UNIQUE INDEX")
+    );
+    assert!(
+        snapshot.indexes[0]
+            .create_sql
+            .contains("`owner_key`, `slug`")
+    );
+    assert_eq!(
+        snapshot.indexes[0].name,
+        "uq_mysql_schema_indexes_owner_key_slug"
+    );
+    assert_eq!(snapshot.indexes[1].name, "idx_mysql_schema_indexes_email");
+    assert!(snapshot.indexes[1].create_sql.contains("CREATE INDEX"));
+}
+
+#[cfg(all(feature = "mysql", feature = "derive"))]
+#[derive(afastorm::Model)]
 #[orm(table = "mysql_text_unique")]
 struct MysqlTextUnique {
     #[orm(primary_key, auto_increment)]

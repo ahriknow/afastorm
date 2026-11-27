@@ -6,7 +6,7 @@
 
 ```toml
 [dependencies]
-afastorm = { version = "0.0.2", features = ["migrate"] }
+afastorm = { version = "0.0.3", features = ["migrate"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde_json = "1"
 ```
@@ -14,7 +14,7 @@ serde_json = "1"
 使用 PostgreSQL 时关闭默认 feature 并选择所需功能：
 
 ```toml
-afastorm = { version = "0.0.2", default-features = false, features = [
+afastorm = { version = "0.0.3", default-features = false, features = [
     "derive", "postgres", "migrate", "uuid", "chrono"
 ] }
 ```
@@ -22,7 +22,7 @@ afastorm = { version = "0.0.2", default-features = false, features = [
 使用 MySQL 时关闭默认 feature 并选择所需功能：
 
 ```toml
-afastorm = { version = "0.0.2", default-features = false, features = [
+afastorm = { version = "0.0.3", default-features = false, features = [
     "derive", "mysql", "migrate"
 ] }
 ```

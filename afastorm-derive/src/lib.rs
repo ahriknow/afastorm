@@ -42,6 +42,11 @@ struct FindJsonArguments {
     operations: Vec<FindJsonOperation>,
 }
 
+struct IndexArguments {
+    fields: Vec<syn::Ident>,
+    unique: bool,
+}
+
 impl Parse for FindJsonArguments {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let content;
@@ -139,6 +144,7 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut ignore_migration = false;
     let mut model_find_by = Vec::new();
     let mut model_find_json = Vec::new();
+    let mut model_indexes = Vec::new();
     for attr in input
         .attrs
         .iter()
@@ -149,10 +155,12 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             &mut table,
             &mut model_find_by,
             &mut model_find_json,
+            &mut model_indexes,
             &mut ignore_migration,
         )?;
     }
 
+    let mut index_arguments = model_indexes;
     let mut metadata = Vec::new();
     let mut value_exprs = Vec::new();
     let mut row_fields = Vec::new();
@@ -164,6 +172,8 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut field_column_names = HashSet::new();
     let mut generated_sources = Vec::new();
     let mut ignored_field_bounds = Vec::new();
+    let mut rust_field_names = HashSet::new();
+    let mut indexable_fields = HashMap::new();
     let mut row_field_index: usize = 0;
     let mut primary_key_value = quote!(None);
     let mut primary_key_is_none = quote!(false);
@@ -184,6 +194,7 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let mut auto_create = false;
         let mut auto_update = false;
         let mut find_by = false;
+        let mut index = false;
         let mut ignore = false;
         let mut has_non_ignore_attribute = false;
         let mut default = None;
@@ -208,6 +219,7 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 &mut auto_create,
                 &mut auto_update,
                 &mut find_by,
+                &mut index,
                 &mut ignore,
                 &mut has_non_ignore_attribute,
                 &mut default,
@@ -219,6 +231,20 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             )?;
         }
 
+        let normalized_rust_name = field_ident.unraw().to_string();
+        rust_field_names.insert(normalized_rust_name.clone());
+        if index {
+            if unique {
+                return Err(syn::Error::new_spanned(
+                    &field_ident,
+                    "`index` cannot be combined with `unique`; `unique` already creates an index",
+                ));
+            }
+            index_arguments.push(IndexArguments {
+                fields: vec![field_ident.clone()],
+                unique: false,
+            });
+        }
         if ignore {
             if has_non_ignore_attribute {
                 return Err(syn::Error::new_spanned(
@@ -234,6 +260,7 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             continue;
         }
 
+        indexable_fields.insert(normalized_rust_name, column_name.clone());
         let (field_type, option_inner) = field_type(&field.ty, json_override)?;
         if (varchar_length.is_some() || text) && (field_type != "String" || option_inner.is_some())
         {
@@ -585,6 +612,62 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
         });
     }
+
+    let mut model_index_names = HashSet::new();
+    let index_metadata = index_arguments
+        .iter()
+        .map(|index| {
+            if index.fields.is_empty() {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "index requires at least one field",
+                ));
+            }
+            let mut field_names = HashSet::new();
+            let columns = index
+                .fields
+                .iter()
+                .map(|field| {
+                    let name = field.unraw().to_string();
+                    if !rust_field_names.contains(&name) {
+                        return Err(syn::Error::new_spanned(
+                            field,
+                            "index fields must name fields on the struct",
+                        ));
+                    }
+                    let Some(column) = indexable_fields.get(&name) else {
+                        return Err(syn::Error::new_spanned(
+                            field,
+                            "index cannot reference an ignored field",
+                        ));
+                    };
+                    if !field_names.insert(name) {
+                        return Err(syn::Error::new_spanned(
+                            field,
+                            "an index cannot list the same field more than once",
+                        ));
+                    }
+                    Ok(column.clone())
+                })
+                .collect::<syn::Result<Vec<_>>>()?;
+            let prefix = if index.unique { "uq" } else { "idx" };
+            let name = format!("{prefix}_{}_{}", table, columns.join("_"));
+            if !model_index_names.insert(name.clone()) {
+                return Err(syn::Error::new_spanned(
+                    &index.fields[0],
+                    "duplicate model index declaration",
+                ));
+            }
+            let unique = index.unique;
+            Ok(quote! {
+                ::afastorm::ModelIndexInfo {
+                    name: #name,
+                    columns: &[#(#columns),*],
+                    unique: #unique,
+                }
+            })
+        })
+        .collect::<syn::Result<Vec<_>>>()?;
     let find_by_items = if find_by_trait_methods.is_empty() {
         quote! {}
     } else {
@@ -805,6 +888,7 @@ fn expand_model(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 version_field: #version,
                 ignore_migration: #ignore_migration,
             };
+            const INDEXES: &'static [::afastorm::ModelIndexInfo] = &[#(#index_metadata),*];
         }
 
         impl<__AfastormDB: ::afastorm::OrmDatabase> ::afastorm::Model<__AfastormDB> for #ident
@@ -872,13 +956,42 @@ fn parse_model_attr(
     table: &mut String,
     find_by: &mut Vec<Vec<syn::Ident>>,
     find_json: &mut Vec<FindJsonArguments>,
+    indexes: &mut Vec<IndexArguments>,
     ignore_migration: &mut bool,
 ) -> syn::Result<()> {
+    let mut last_index = None;
     attr.parse_nested_meta(|meta| {
+        if !meta.path.is_ident("index") && !meta.path.is_ident("unique") {
+            last_index = None;
+        }
         if meta.path.is_ident("table") {
             let value = meta.value()?.parse::<LitStr>()?.value();
             validate_identifier(&value, meta.path.span(), "table")?;
             *table = value;
+        } else if meta.path.is_ident("index") {
+            let mut fields = Vec::new();
+            meta.parse_nested_meta(|nested| {
+                let Some(field) = nested.path.get_ident() else {
+                    return Err(nested.error("index fields must be identifiers"));
+                };
+                reject_option_value(&nested, "index field")?;
+                fields.push(field.clone());
+                Ok(())
+            })?;
+            if fields.is_empty() {
+                return Err(meta.error("index requires at least one field"));
+            }
+            indexes.push(IndexArguments {
+                fields,
+                unique: false,
+            });
+            last_index = Some(indexes.len() - 1);
+        } else if meta.path.is_ident("unique") {
+            reject_option_value(&meta, "unique")?;
+            let Some(index) = last_index.take() else {
+                return Err(meta.error("model-level `unique` must follow an `index(...)`"));
+            };
+            indexes[index].unique = true;
         } else if meta.path.is_ident("find_by") {
             let mut fields = Vec::new();
             meta.parse_nested_meta(|nested| {
@@ -916,6 +1029,7 @@ fn parse_field_attr(
     auto_create: &mut bool,
     auto_update: &mut bool,
     find_by: &mut bool,
+    index: &mut bool,
     ignore: &mut bool,
     has_non_ignore_attribute: &mut bool,
     default: &mut Option<DefaultSpec>,
@@ -983,6 +1097,10 @@ fn parse_field_attr(
             *has_non_ignore_attribute = true;
             reject_option_value(&meta, "find_by")?;
             *find_by = true;
+        } else if meta.path.is_ident("index") {
+            *has_non_ignore_attribute = true;
+            reject_option_value(&meta, "index")?;
+            *index = true;
         } else if meta.path.is_ident("default_bool") {
             *has_non_ignore_attribute = true;
             set_default(

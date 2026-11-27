@@ -1,0 +1,5 @@
+error: index fields must name fields on the struct
+ --> tests/ui/model_index_rejects_unknown_field.rs:4:23
+  |
+4 | #[orm(index(owner_id, missing))]
+  |                       ^^^^^^^

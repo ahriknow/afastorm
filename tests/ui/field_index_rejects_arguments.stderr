@@ -1,0 +1,5 @@
+error: `index` does not accept a value
+ --> tests/ui/field_index_rejects_arguments.rs:5:11
+  |
+5 |     #[orm(index(email))]
+  |           ^^^^^

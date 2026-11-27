@@ -50,13 +50,13 @@ sqlite
 默认 SQLite 并启用迁移：
 
 ```toml
-afastorm = { version = "0.0.2", features = ["migrate"] }
+afastorm = { version = "0.0.3", features = ["migrate"] }
 ```
 
 PostgreSQL、迁移、UUID 和 chrono：
 
 ```toml
-afastorm = { version = "0.0.2", default-features = false, features = [
+afastorm = { version = "0.0.3", default-features = false, features = [
     "derive", "postgres", "migrate", "uuid", "chrono"
 ] }
 ```
@@ -64,7 +64,7 @@ afastorm = { version = "0.0.2", default-features = false, features = [
 MySQL、迁移：
 
 ```toml
-afastorm = { version = "0.0.2", default-features = false, features = [
+afastorm = { version = "0.0.3", default-features = false, features = [
     "derive", "mysql", "migrate"
 ] }
 ```
@@ -72,7 +72,7 @@ afastorm = { version = "0.0.2", default-features = false, features = [
 在 PostgreSQL 中使用 Decimal 和 JSON：
 
 ```toml
-afastorm = { version = "0.0.2", default-features = false, features = [
+afastorm = { version = "0.0.3", default-features = false, features = [
     "derive", "postgres", "rust_decimal"
 ] }
 ```

@@ -34,6 +34,25 @@ String 字段使用后端适当的映射。MySQL 默认使用 `VARCHAR(255)`；�
 这些属性要求字段是非空的 `String`，且不能同时使用。MySQL 不允许在 `TEXT` 上使用内联
 `UNIQUE`约束；请改用长度受限的 `VARCHAR`、哈希列或前缀索引。
 
+## 索引声明
+
+字段上的 `#[orm(index)]` 创建单列普通索引；`#[orm(unique)]` 创建单列唯一约束/索引。
+模型上的 `#[orm(index(field_a, field_b))]` 创建组合普通索引，字段名必须是结构体中的 Rust 字段名，
+实际 SQL 使用映射后的数据库列名。需要组合唯一索引时，在同一模型属性的该索引后添加 `unique`：
+
+```rust,ignore
+#[derive(Debug, Model)]
+#[orm(table = "uploaded_assets", index(user_id, file_md5), unique)]
+struct UploadedAsset {
+    user_id: String,
+    file_md5: String,
+}
+```
+
+索引名由 ORM 按 `idx_<表名>_<列名...>` 或 `uq_<表名>_<列名...>` 生成。模型级属性支持重复声明多个
+索引；`unique` 修饰紧邻它前面的 `index(...)`。字段级 `index` 不接受参数；字段级 `index` 和 `unique`
+不能同时使用。未知字段、被 `ignore` 的字段及重复列会在编译时报告错误。
+
 在模型级 `#[orm(...)]` 属性中添加 `ignore_migration`，可使模型不参与 schema snapshot、
 schema 语句生成和 `create_registered_tables`。该模型仍会注册，仍可使用 Repository。
 
